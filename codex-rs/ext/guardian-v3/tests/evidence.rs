@@ -53,6 +53,7 @@ async fn create_store(path: &Path, owner: ThreadId) -> anyhow::Result<LocalThrea
             session_id: owner.into(),
             thread_id: owner,
             extra_config: None,
+            wire_session_id: owner,
             forked_from_id: None,
             parent_thread_id: None,
             source: SessionSource::Exec,

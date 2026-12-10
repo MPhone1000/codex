@@ -1126,6 +1126,7 @@ impl Session {
             thread_name: None,
             disabled_plugin_ids,
             guardian_retention: config.guardian_retention_policy(),
+            wire_session_id: conversation_history.wire_session_id(),
             original_config_do_not_use: Arc::clone(&config),
             metrics_service_name,
             app_server_client_name: None,

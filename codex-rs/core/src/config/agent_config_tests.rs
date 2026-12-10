@@ -1313,16 +1313,16 @@ default_wait_timeout_ms = 0
             "features.multi_agent_v2.min_wait_timeout_ms must be at least 0",
         ),
         (
-            "min_wait_timeout_ms = 3600001",
-            "features.multi_agent_v2.min_wait_timeout_ms must be at most 3600000",
+            "min_wait_timeout_ms = 14400001",
+            "features.multi_agent_v2.min_wait_timeout_ms must be at most 14400000",
         ),
         (
             "max_wait_timeout_ms = -1",
             "features.multi_agent_v2.max_wait_timeout_ms must be at least 0",
         ),
         (
-            "max_wait_timeout_ms = 3600001",
-            "features.multi_agent_v2.max_wait_timeout_ms must be at most 3600000",
+            "max_wait_timeout_ms = 14400001",
+            "features.multi_agent_v2.max_wait_timeout_ms must be at most 14400000",
         ),
         (
             "default_wait_timeout_ms = -1",
