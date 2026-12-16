@@ -436,6 +436,8 @@ pub struct ResponsesApiRequest {
     pub access_programs: Option<AccessPrograms>,
     #[serde(skip_serializing_if = "codex_protocol::RequestCountry::is_omitted")]
     pub request_country: codex_protocol::RequestCountry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<i64>,
 }
 
 impl<'a> From<&'a ResponsesApiRequest> for ResponseCreateWsRequest<'a> {
@@ -457,6 +459,7 @@ impl<'a> From<&'a ResponsesApiRequest> for ResponseCreateWsRequest<'a> {
             prompt_cache_key: request.prompt_cache_key.as_deref(),
             prompt_cache_options: request.prompt_cache_options,
             text: request.text.as_ref(),
+            max_output_tokens: request.max_output_tokens,
             generate: None,
             client_metadata: request.client_metadata.clone(),
             access_programs: request.access_programs,
@@ -494,6 +497,8 @@ pub struct ResponseCreateWsRequest<'a> {
     pub prompt_cache_options: Option<PromptCacheOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<&'a TextControls>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generate: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
