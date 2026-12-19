@@ -224,6 +224,7 @@ struct ModelClientState {
     model_verbosity: Option<VerbosityConfig>,
     content_item_kinds_enabled: bool,
     reasoning_effort_override_enabled: bool,
+    model_max_output_tokens: Option<i64>,
     enable_request_compression: bool,
     include_timing_metrics: bool,
     beta_features_header: Option<String>,
@@ -549,6 +550,7 @@ fn responses_request_properties_mismatch(
         client_metadata: _,
         access_programs: _,
         request_country: _,
+        max_output_tokens: _,
     } = previous;
     let ResponsesApiRequest {
         model: current_model,
@@ -568,6 +570,7 @@ fn responses_request_properties_mismatch(
         client_metadata: _,
         access_programs: _,
         request_country: _,
+        max_output_tokens: _,
     } = current;
 
     // Stream options control delivery for this response, not the context
@@ -696,6 +699,7 @@ impl ModelClient {
         model_verbosity: Option<VerbosityConfig>,
         content_item_kinds_enabled: bool,
         reasoning_effort_override_enabled: bool,
+        model_max_output_tokens: Option<i64>,
         enable_request_compression: bool,
         include_timing_metrics: bool,
         beta_features_header: Option<String>,
@@ -736,6 +740,7 @@ impl ModelClient {
                 model_verbosity,
                 content_item_kinds_enabled,
                 reasoning_effort_override_enabled,
+                model_max_output_tokens,
                 enable_request_compression,
                 include_timing_metrics,
                 beta_features_header,
@@ -1518,6 +1523,7 @@ impl ModelClient {
             client_metadata: None,
             access_programs: None,
             request_country: Default::default(),
+            max_output_tokens: self.state.model_max_output_tokens,
         };
         Ok(request)
     }
