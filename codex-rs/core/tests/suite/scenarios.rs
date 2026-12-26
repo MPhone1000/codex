@@ -4329,6 +4329,20 @@ async fn attached_side_chat_preserves_model_context_on_cold_resume() -> Result<(
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
+    let parent = test.session_configured.session_id.to_string();
+    let side = child.thread_id.to_string();
+    assert_ne!(parent, side);
+    for request in &requests[1..] {
+        assert_eq!(
+            request.header("session-id").as_deref(),
+            Some(parent.as_str())
+        );
+        let extra: serde_json::Value =
+            serde_json::from_str(&request.header("extra").expect("extra header"))?;
+        assert_eq!(extra["session_id"], parent);
+        assert_eq!(request.header("thread-id").as_deref(), Some(side.as_str()));
+        assert_eq!(request.body_json()["client_metadata"]["session_id"], side);
+    }
     insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
         "A side chat receives the parent turn as reference, adds its own turn, and resumes from disk with the policy and prior answer intact.",
         &requests,

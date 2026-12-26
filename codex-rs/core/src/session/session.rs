@@ -1063,7 +1063,6 @@ impl Session {
             | InitialHistory::Resumed(_)
             | InitialHistory::Forked(_) => None,
         };
-        let ephemeral_fork_source = fork_source.filter(|_| config.ephemeral);
         let resumed_meta = match &initial_history {
             InitialHistory::Resumed(resumed) => {
                 resumed.history.iter().find_map(|item| match item {
@@ -1191,6 +1190,12 @@ impl Session {
             });
         let wire_session_id = session_configuration.wire_session_id.unwrap_or(thread_id);
         session_configuration.wire_session_id = Some(wire_session_id);
+        // Independent forks replay encrypted history, including after a cold resume.
+        // Keep the original route without changing the fork's own session identity.
+        let fork_route = (owns_session
+            && !session_configuration.session_source.is_non_root_agent()
+            && wire_session_id != thread_id)
+            .then_some(wire_session_id);
         let mcp_thread_init = thread_extension_init.clone();
         let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
             thread_id.to_string(),
@@ -2102,7 +2107,7 @@ impl Session {
                     &session_configuration.session_source,
                     session_configuration.parent_thread_id,
                 )
-                .or_else(|| ephemeral_fork_source.map(|source| source.to_string())),
+                .or_else(|| fork_route.map(|id| id.to_string())),
                 tx_event.clone(),
                 &thread_extension_data,
                 crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),

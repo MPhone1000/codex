@@ -9,6 +9,7 @@ use codex_protocol::protocol::TurnEnvironmentSelection;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
+use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_once_match;
@@ -187,6 +188,61 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
         })
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_forks_keep_root_routing_without_overriding_cache_policy() -> Result<()> {
+    let server = start_mock_server().await;
+    let mut test = test_codex()
+        .with_config(|config| config.model_provider.name = "Test gateway".to_string())
+        .build_with_auto_env(&server)
+        .await?;
+    let root = test.session_configured.session_id.to_string();
+    let reasoning = ev_reasoning_item("rs_root", &["plan"], &[]);
+    let encrypted = reasoning["item"]["encrypted_content"].clone();
+    mount_sse_once(&server, sse(vec![reasoning, ev_completed("root")])).await;
+    test.submit_text_turn("root").await?;
+
+    for (turn, policy) in [
+        ("saved", PromptCacheKey::SessionDerived),
+        ("nested", PromptCacheKey::Omit),
+    ] {
+        test.codex.flush_rollout().await?;
+        let mut options = test.start_thread_options().await;
+        options.prompt_cache_key = policy.clone();
+        let fork = test
+            .thread_manager
+            .fork_legacy_thread(
+                codex_core::ForkSnapshot::Interrupted,
+                options,
+                test.codex.rollout_path().expect("source rollout"),
+            )
+            .await?;
+        let child = fork.thread_id.to_string();
+        assert_ne!(child, root);
+        test.codex = fork.thread;
+        let response = mount_sse_once(&server, sse(vec![ev_completed(turn)])).await;
+        test.submit_text_turn(turn).await?;
+        let request = response.single_request();
+        let extra: Value = serde_json::from_str(&request.header("extra").expect("extra header"))?;
+        assert_eq!(extra["session_id"], root);
+        assert_eq!(request.header("session-id").as_deref(), Some(root.as_str()));
+        assert_eq!(request.header("thread-id").as_deref(), Some(child.as_str()));
+        let body = request.body_json();
+        assert_eq!(body["client_metadata"]["session_id"], child);
+        assert!(
+            body["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .any(|item| item["encrypted_content"] == encrypted)
+        );
+        assert_eq!(
+            body.get("prompt_cache_key"),
+            expected_prompt_cache_key(&policy, &root).as_ref()
+        );
+    }
     Ok(())
 }
 
