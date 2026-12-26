@@ -1,3 +1,5 @@
+> **MPhone1000/codex 内部版本**：请先阅读[发布与安装手册](release-playbook/README.md)和[补丁核对表](release-playbook/PATCHES.md)。[内部发布包](https://github.com/MPhone1000/codex/releases/latest)与下方上游官方安装渠道不同。
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />

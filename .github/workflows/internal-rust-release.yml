@@ -21,6 +21,11 @@ on:
         required: false
         default: true
         type: boolean
+      expected_main_sha:
+        description: Optional reviewed main SHA. After publication, sync main to the pinned release tree.
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -454,3 +459,45 @@ jobs:
         with:
           name: internal-release-dry-run-${{ needs.meta.outputs.version }}
           path: dist/**
+
+  sync-main:
+    needs: [meta, bundle]
+    if: inputs.publish && inputs.expected_main_sha != '' && github.repository == 'MPhone1000/codex'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Sync the published tree without rewriting main or the candidate
+        shell: bash
+        env:
+          EXPECTED_MAIN: ${{ inputs.expected_main_sha }}
+          RELEASE_SHA: ${{ needs.meta.outputs.release_ref }}
+          RELEASE_TAG: ${{ needs.meta.outputs.internal_tag }}
+          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_MAIN" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_REF" == "refs/heads/candidate/queue/$UPSTREAM_TAG" ]]
+          [[ "$RELEASE_SHA" == "$GITHUB_SHA" ]]
+          [[ "$RELEASE_TAG" == "internal-$UPSTREAM_TAG" || "$RELEASE_TAG" == "internal-$UPSTREAM_TAG-"* ]]
+          [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$RELEASE_SHA" ]]
+          [[ "$(git rev-parse "refs/remotes/origin/candidate/queue/$UPSTREAM_TAG")" == "$RELEASE_SHA" ]]
+          current="$(git rev-parse refs/remotes/origin/main)"
+          if git merge-base --is-ancestor "$RELEASE_SHA" "$current"; then
+            echo "Release already present on main."
+            exit 0
+          fi
+          if [[ "$current" != "$EXPECTED_MAIN" ]]; then
+            echo "::error::main changed during the build; review it before syncing."
+            exit 1
+          fi
+          # Each candidate is based on a fresh upstream tag. Preserve both histories,
+          # but use the exact tested tree instead of merging obsolete fork patches.
+          git config user.name MPhone1000
+          git config user.email 25451973+MPhone1000@users.noreply.github.com
+          merge="$(git commit-tree "$RELEASE_SHA^{tree}" -p "$current" -p "$RELEASE_SHA" -m "Sync main to $RELEASE_TAG")"
+          git push origin "$merge:refs/heads/main"

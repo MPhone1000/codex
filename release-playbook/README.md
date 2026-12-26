@@ -43,31 +43,26 @@ gh release view rust-vX.Y.Z --repo openai/codex
 ### 步骤B：从上游标签创建候选分支
 
 ```bash
-git switch -C candidate/queue/rust-vX.Y.Z rust-vX.Y.Z
+git switch -c candidate/queue/rust-vX.Y.Z rust-vX.Y.Z
 ```
 
 ## 4. 移植Fork补丁（先进行语义对齐）
 
-使用上一个候选分支作为默认补丁来源，然后将fork补丁重放到新的候选分支上。
+以最近一次成功发布的内部标签为准，而不是按提交时间猜测分支。检查对应候选分支在发布后有无修复；未发布的修复需单独审核、移植。不要从 `main` 重放同步提交。
+
+以下示例在 Bash 中执行，替换为**上一版**标签。若内部标签带修订后缀，仍以对应的上游基础版本计算差异。
 
 ```bash
-git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/remotes/origin/candidate/queue/rust-v*
+prev_upstream_tag=rust-v0.179.0
+prev_release=internal-rust-v0.179.0
+git fetch origin "refs/tags/$prev_release:refs/tags/$prev_release"
+gh release view "$prev_release" --repo MPhone1000/codex
+git merge-base --is-ancestor "$prev_upstream_tag" "$prev_release" || exit 1
+git log --oneline "$prev_release..origin/candidate/queue/$prev_upstream_tag"
+git log --reverse --no-merges --oneline "$prev_upstream_tag..$prev_release"
 ```
 
-选取上一个已发布的候选分支（示例：`origin/candidate/queue/rust-v0.124.0`）：
-
-```bash
-prev_candidate="origin/candidate/queue/rust-v0.124.0"
-prev_upstream_tag="${prev_candidate#origin/candidate/queue/}"
-
-mapfile -t patch_commits < <(
-  git rev-list --reverse --no-merges "${prev_upstream_tag}..${prev_candidate}"
-)
-
-for commit in "${patch_commits[@]}"; do
-  git cherry-pick -x "${commit}"
-done
-```
+按输出顺序逐个执行 `git cherry-pick -x <commit>`。遇到冲突时停止，核对上游语义后再继续。已经包含在整合提交中的历史补丁不要重复应用。新修复和回归测试尽量单独提交。
 
 按以下顺序维护候选分支的补丁栈：
 
@@ -85,10 +80,11 @@ done
 
 ## 5. 验证并发布候选分支
 
-至少执行：
+先逐项核对 [PATCHES.md](PATCHES.md) 中的行为和回归测试，记录验证结果及未覆盖项。重点检查请求实际收到的路由 ID、安装后的配置和打包产物，不以编译成功代替行为验证。新增、移除或变更内部补丁时同步更新清单。
 
 ```bash
-git diff --check
+git diff --check rust-vX.Y.Z HEAD
+git status --short
 ```
 
 根据仓库策略，对受影响的Crate运行相关的格式化/测试，然后推送：
@@ -101,10 +97,23 @@ git push -u origin candidate/queue/rust-vX.Y.Z
 
 必须通过`--ref`指定候选分支，以确保GitHub使用候选分支中的最新工作流定义，而不是默认分支中的旧版本。
 
-发布版本：
+发布版本时将 `release_ref` 固定为已推送的提交。默认不写 `main`；下面示例同时请求成功后同步。先审查 `main` 上的独有变更，确认没有需单独保留的改动，否则停止并先移植。
 
 ```bash
-gh workflow run internal-rust-release.yml --ref candidate/queue/rust-vX.Y.Z -R MPhone1000/codex -f upstream_tag=rust-vX.Y.Z -f release_ref=candidate/queue/rust-vX.Y.Z -f internal_tag=internal-rust-vX.Y.Z -f publish=true
+candidate=candidate/queue/rust-vX.Y.Z
+git fetch origin main "$candidate"
+release_sha=$(git rev-parse "origin/$candidate")
+main_sha=$(git rev-parse origin/main)
+git log --first-parent -10 --oneline "$main_sha"
+git diff --stat "$main_sha" "$release_sha" -- release-playbook scripts/install .github/workflows
+```
+
+确认后执行（只发布时省略 `expected_main_sha`）：
+
+```bash
+gh workflow run internal-rust-release.yml --ref "$candidate" -R MPhone1000/codex \
+  -f upstream_tag=rust-vX.Y.Z -f release_ref="$release_sha" \
+  -f internal_tag=internal-rust-vX.Y.Z -f publish=true -f expected_main_sha="$main_sha"
 ```
 
 仅进行空跑捆绑：
@@ -134,9 +143,11 @@ gh release view internal-rust-vX.Y.Z --repo MPhone1000/codex
 
 ## 8. 纠正性发布
 
-如果后续的补丁移植有误，请修复候选分支并使用新的内部标签再次运行工作流调度。
+若已发布的补丁有误，请修复候选分支，并使用新标签（例如 `internal-rust-vX.Y.Z-fix.1`）重新发布，不要移动旧标签。
 
-本操作手册中不需要`queue/internal`、`queue/base/internal`或`main`提升步骤。
+可选的 `sync-main` 作业在正式发布成功后验证候选分支、发布标签与指定 SHA 一致，以审核过的 `main` 为第一父提交、发布提交为第二父提交，使用发布版的完整文件树，非强制推送。不会把 `main` 的历史合回候选分支。
+
+若同步失败，先核对 Release 是否已经发布、分支是否变化以及 Actions 写权限。不要为重试同步而重复发布或强推。完成后用 `git fetch origin main --tags` 和 `git diff --exit-code internal-rust-vX.Y.Z origin/main` 核对文件树。
 
 ## 9. 安装时选择 Ark（macOS / Linux）
 
