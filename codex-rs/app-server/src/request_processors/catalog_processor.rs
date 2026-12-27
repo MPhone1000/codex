@@ -1,20 +1,29 @@
 use super::*;
+use crate::model_catalog::ModelCatalog;
+use codex_app_server_protocol::ExperimentalFeatureState;
+use codex_config::ConfigPathContext;
+use codex_core::config::permission_profile_catalog;
+use codex_hooks::HookListEntryHandler;
+use codex_utils_absolute_path::AbsolutePathBufGuard;
+use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
 
 #[derive(Clone)]
 pub(crate) struct CatalogRequestProcessor {
-    pub(super) auth_manager: Arc<AuthManager>,
+    pub(super) outgoing: Arc<OutgoingMessageSender>,
+    pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) thread_manager: Arc<ThreadManager>,
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
-    pub(super) workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
+    model_catalog: Arc<ModelCatalog>,
 }
 
 const SKILLS_LIST_CWD_CONCURRENCY: usize = 5;
 
 fn skills_to_info(
-    skills: &[codex_core::skills::SkillMetadata],
-    disabled_paths: &HashSet<AbsolutePathBuf>,
+    skills: &[codex_skills::SkillMetadata],
+    disabled_paths: &HashSet<PathUri>,
 ) -> Vec<codex_app_server_protocol::SkillMetadata> {
     skills
         .iter()
@@ -30,6 +39,8 @@ fn skills_to_info(
                         short_description: interface.short_description,
                         icon_small: interface.icon_small,
                         icon_large: interface.icon_large,
+                        icon_small_url: None,
+                        icon_large_url: None,
                         brand_color: interface.brand_color,
                         default_prompt: interface.default_prompt,
                     }
@@ -50,9 +61,10 @@ fn skills_to_info(
                             .collect(),
                     }
                 }),
-                path: skill.path_to_skills_md.clone(),
+                path: skill.path_to_skills_md.clone().into(),
                 scope: skill.scope.into(),
                 enabled,
+                plugin_id: skill.plugin_id.clone(),
             }
         })
         .collect()
@@ -61,28 +73,44 @@ fn skills_to_info(
 fn hooks_to_info(hooks: &[codex_hooks::HookListEntry]) -> Vec<HookMetadata> {
     hooks
         .iter()
-        .map(|hook| HookMetadata {
-            key: hook.key.clone(),
-            event_name: hook.event_name.into(),
-            handler_type: hook.handler_type.into(),
-            matcher: hook.matcher.clone(),
-            command: hook.command.clone(),
-            timeout_sec: hook.timeout_sec,
-            status_message: hook.status_message.clone(),
-            source_path: hook.source_path.clone(),
-            source: hook.source.into(),
-            plugin_id: hook.plugin_id.clone(),
-            display_order: hook.display_order,
-            enabled: hook.enabled,
-            is_managed: hook.is_managed,
-            current_hash: hook.current_hash.clone(),
-            trust_status: hook.trust_status.into(),
+        .filter(|hook| !hook.builtin)
+        .map(|hook| {
+            let handler = match &hook.handler {
+                HookListEntryHandler::Command { command, r#async } => {
+                    HookHandlerMetadata::Command {
+                        command: command.clone(),
+                        r#async: *r#async,
+                    }
+                }
+                HookListEntryHandler::McpTool { server, tool } => HookHandlerMetadata::McpTool {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                },
+            };
+            HookMetadata {
+                key: hook.key.clone(),
+                event_name: hook.event_name.into(),
+                handler,
+                matcher: hook.matcher.clone(),
+                timeout_sec: hook.timeout_sec,
+                status_message: hook.status_message.clone(),
+                additional_context_limit: hook.additional_context_limit,
+                source_path: hook.source_path.clone(),
+                source: hook.source.into(),
+                plugin_id: hook.plugin_id.clone(),
+                environment_id: hook.environment_id.clone(),
+                display_order: hook.display_order,
+                enabled: hook.enabled,
+                is_managed: hook.is_managed,
+                current_hash: hook.current_hash.clone(),
+                trust_status: hook.trust_status.into(),
+            }
         })
         .collect()
 }
 
 fn errors_to_info(
-    errors: &[codex_core::skills::SkillError],
+    errors: &[codex_skills::SkillError],
 ) -> Vec<codex_app_server_protocol::SkillErrorInfo> {
     errors
         .iter()
@@ -95,18 +123,20 @@ fn errors_to_info(
 
 impl CatalogRequestProcessor {
     pub(crate) fn new(
-        auth_manager: Arc<AuthManager>,
+        outgoing: Arc<OutgoingMessageSender>,
+        skills_watcher: Arc<SkillsWatcher>,
         thread_manager: Arc<ThreadManager>,
         config: Arc<Config>,
         config_manager: ConfigManager,
-        workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
+        model_catalog: Arc<ModelCatalog>,
     ) -> Self {
         Self {
-            auth_manager,
+            outgoing,
+            skills_watcher,
             thread_manager,
             config,
             config_manager,
-            workspace_settings_cache,
+            model_catalog,
         }
     }
 
@@ -137,11 +167,74 @@ impl CatalogRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn skills_extra_roots_set(
+        &self,
+        params: SkillsExtraRootsSetParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.skills_extra_roots_set_response(params)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
     pub(crate) async fn model_list(
         &self,
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        Self::list_models(self.thread_manager.clone(), params)
+        let (config, models_manager) = match params.model_provider.as_deref() {
+            None => self
+                .model_catalog
+                .current()
+                .await
+                .map_err(|err| config_load_error(&err))?,
+            Some(provider_id) => {
+                if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
+                    active
+                } else {
+                    let config =
+                        config_for_provider(&self.config_manager, Some(provider_id)).await?;
+                    // A named catalog must not replace the default provider's disk cache.
+                    let manager = self.thread_manager.temporary_models_manager_for_config(
+                        &config,
+                        &codex_models_manager::manager::ModelCatalogSettings::default(),
+                    );
+                    (config, manager)
+                }
+            }
+        };
+        // Gate the same provider used by the catalog, including when its model cache is warm.
+        // Resolving credentials may refresh them, but explicit host policy prevents browser login.
+        if let Some(gateway) = codex_model_provider::create_model_provider(
+            config.model_provider.clone(),
+            Some(self.thread_manager.auth_manager()),
+        )
+        .gateway_auth_manager()
+        .map_err(|error| internal_error(error.to_string()))?
+        {
+            // Refreshing credentials can contact the gateway before the catalog's own check.
+            self.config_manager
+                .check_thread_model_provider(&config)
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            if let Err(error) = gateway.resolve_access_token().await {
+                let current = self
+                    .config_manager
+                    .load_non_project_config_with_provider(params.model_provider.as_deref())
+                    .await
+                    .map_err(|err| config_load_error(&err))?;
+                // An explicit selection need not match the current default.
+                if current.model_providers.get(&config.model_provider_id)
+                    != Some(&config.model_provider)
+                    || (params.model_provider.is_none()
+                        && current.model_provider_id != config.model_provider_id)
+                {
+                    return Err(invalid_request(
+                        "Model provider settings changed. Restart Codex to apply them, then retry fetching the model list",
+                    ));
+                }
+                return Err(invalid_request(error.to_string()));
+            }
+        }
+        self.list_models(params, config, models_manager)
             .await
             .map(|response| Some(response.into()))
     }
@@ -151,6 +244,15 @@ impl CatalogRequestProcessor {
         params: ExperimentalFeatureListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         self.experimental_feature_list_response(params)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn permission_profile_list(
+        &self,
+        params: PermissionProfileListParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.permission_profile_list_response(params)
             .await
             .map(|response| Some(response.into()))
     }
@@ -198,38 +300,28 @@ impl CatalogRequestProcessor {
             .map_err(|err| internal_error(format!("failed to reload config: {err}")))
     }
 
-    async fn workspace_codex_plugins_enabled(
-        &self,
-        config: &Config,
-        auth: Option<&CodexAuth>,
-    ) -> bool {
-        match workspace_settings::codex_plugins_enabled_for_workspace(
-            config,
-            auth,
-            Some(&self.workspace_settings_cache),
-        )
-        .await
-        {
-            Ok(enabled) => enabled,
-            Err(err) => {
-                warn!(
-                    "failed to fetch workspace Codex plugins setting; allowing Codex plugins: {err:#}"
-                );
-                true
-            }
-        }
-    }
-
     async fn list_models(
-        thread_manager: Arc<ThreadManager>,
+        &self,
         params: ModelListParams,
+        config: Arc<Config>,
+        models_manager: codex_models_manager::manager::SharedModelsManager,
     ) -> Result<ModelListResponse, JSONRPCErrorError> {
         let ModelListParams {
             limit,
             cursor,
             include_hidden,
+            model_provider: _,
         } = params;
-        let models = supported_models(thread_manager, include_hidden.unwrap_or(false)).await;
+        let presets = self
+            .model_catalog
+            .list_models_from_snapshot(
+                config,
+                models_manager,
+                codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
+            )
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        let models = supported_models(presets, include_hidden.unwrap_or(false));
         let total = models.len();
 
         if total == 0 {
@@ -285,15 +377,38 @@ impl CatalogRequestProcessor {
         &self,
         params: ExperimentalFeatureListParams,
     ) -> Result<ExperimentalFeatureListResponse, JSONRPCErrorError> {
-        let ExperimentalFeatureListParams { cursor, limit } = params;
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        let auth = self.auth_manager.auth().await;
-        let workspace_codex_plugins_enabled = self
-            .workspace_codex_plugins_enabled(&config, auth.as_ref())
-            .await;
-
+        let ExperimentalFeatureListParams {
+            cursor,
+            limit,
+            thread_id,
+            names,
+            compact,
+        } = params;
+        let config = match thread_id.as_deref() {
+            Some(thread_id) => {
+                let thread_id = ThreadId::from_string(thread_id)
+                    .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+                let thread = self
+                    .thread_manager
+                    .get_thread(thread_id)
+                    .await
+                    .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+                let thread_config = thread.config().await;
+                self.config_manager
+                    .load_latest_config_with_session_layers(
+                        &thread_config.config_layer_stack,
+                        &thread_config.cwd,
+                    )
+                    .await
+                    .map_err(|err| internal_error(format!("failed to reload config: {err}")))?
+            }
+            None => self.load_latest_config(/*fallback_cwd*/ None).await?,
+        };
+        let policy = config.features.feature_policy();
         let data = FEATURES
             .iter()
+            .filter(|spec| policy.allows_audience(spec.audience))
+            .filter(|spec| names.as_ref().is_none_or(|names| names.contains(spec.key)))
             .map(|spec| {
                 let (stage, display_name, description, announcement) = match spec.stage {
                     Stage::Experimental {
@@ -325,21 +440,13 @@ impl CatalogRequestProcessor {
                     display_name,
                     description,
                     announcement,
-                    enabled: config.features.enabled(spec.id)
-                        && (workspace_codex_plugins_enabled
-                            || !matches!(spec.id, Feature::Apps | Feature::Plugins)),
+                    enabled: config.features.enabled(spec.id),
                     default_enabled: spec.default_enabled,
                 }
             })
             .collect::<Vec<_>>();
 
         let total = data.len();
-        if total == 0 {
-            return Ok(ExperimentalFeatureListResponse {
-                data: Vec::new(),
-                next_cursor: None,
-            });
-        }
 
         // Clamp to 1 so limit=0 cannot return a non-advancing page.
         let effective_limit = limit.unwrap_or(total as u32).max(1) as usize;
@@ -359,14 +466,88 @@ impl CatalogRequestProcessor {
         }
 
         let end = start.saturating_add(effective_limit).min(total);
-        let data = data[start..end].to_vec();
-        let next_cursor = if end < total {
-            Some(end.to_string())
+        let page = data.into_iter().skip(start).take(effective_limit);
+        let (data, states) = if compact.unwrap_or_default() {
+            let states = page.map(|feature| {
+                if feature.display_name.is_some()
+                    || feature.description.is_some()
+                    || feature.announcement.is_some()
+                {
+                    ExperimentalFeatureState::Full(feature)
+                } else {
+                    ExperimentalFeatureState::State(
+                        feature.name,
+                        feature.stage,
+                        feature.enabled,
+                        feature.default_enabled,
+                    )
+                }
+            });
+            (Vec::new(), states.collect())
         } else {
-            None
+            (page.collect(), Vec::new())
+        };
+        Ok(ExperimentalFeatureListResponse {
+            data,
+            states,
+            next_cursor: (end < total).then(|| end.to_string()),
+        })
+    }
+
+    async fn permission_profile_list_response(
+        &self,
+        params: PermissionProfileListParams,
+    ) -> Result<PermissionProfileListResponse, JSONRPCErrorError> {
+        let PermissionProfileListParams { cursor, limit, cwd } = params;
+        let (cwd, config_layer_stack) = match cwd {
+            Some(cwd) => self
+                .resolve_cwd_config(&PathBuf::from(cwd))
+                .await
+                .map_err(|err| internal_error(format!("failed to reload config: {err}")))?,
+            None => (
+                self.config.cwd.clone(),
+                self.config_manager
+                    .load_config_layers(/*cwd*/ None)
+                    .await
+                    .map_err(|err| internal_error(format!("failed to reload config: {err}")))?,
+            ),
+        };
+        let context = ConfigPathContext::new(
+            PathConvention::native(),
+            Some(PathUri::from_abs_path(&cwd)),
+            AbsolutePathBufGuard::home_directory()
+                .and_then(|home| PathUri::from_host_native_path(home).ok()),
+        );
+        let profiles = permission_profile_catalog(&config_layer_stack, &context)
+            .map_err(|err| internal_error(format!("failed to resolve permission profiles: {err}")))?
+            .into_iter()
+            .map(|profile| PermissionProfileSummary {
+                id: profile.id,
+                description: profile.description,
+                allowed: profile.allowed,
+            })
+            .collect::<Vec<_>>();
+        let total = profiles.len();
+        let effective_limit = limit.unwrap_or(total as u32).max(1) as usize;
+        let effective_limit = effective_limit.min(total);
+        let start = match cursor {
+            Some(cursor) => cursor
+                .parse::<usize>()
+                .map_err(|_| invalid_request(format!("invalid cursor: {cursor}")))?,
+            None => 0,
         };
 
-        Ok(ExperimentalFeatureListResponse { data, next_cursor })
+        if start > total {
+            return Err(invalid_request(format!(
+                "cursor {start} exceeds total permission profiles {total}"
+            )));
+        }
+
+        let end = start.saturating_add(effective_limit).min(total);
+        let data = profiles[start..end].to_vec();
+        let next_cursor = (end < total).then_some(end.to_string());
+
+        Ok(PermissionProfileListResponse { data, next_cursor })
     }
 
     async fn mock_experimental_method_inner(
@@ -382,68 +563,34 @@ impl CatalogRequestProcessor {
         &self,
         params: SkillsListParams,
     ) -> Result<SkillsListResponse, JSONRPCErrorError> {
-        let SkillsListParams {
-            cwds,
-            force_reload,
-            per_cwd_extra_user_roots,
-        } = params;
+        let SkillsListParams { cwds, force_reload } = params;
         let cwds = if cwds.is_empty() {
             vec![self.config.cwd.to_path_buf()]
         } else {
             cwds
         };
-        let cwd_set: HashSet<PathBuf> = cwds.iter().cloned().collect();
 
-        let mut extra_roots_by_cwd: HashMap<PathBuf, Vec<AbsolutePathBuf>> = HashMap::new();
-        for entry in per_cwd_extra_user_roots.unwrap_or_default() {
-            if !cwd_set.contains(&entry.cwd) {
-                warn!(
-                    cwd = %entry.cwd.display(),
-                    "ignoring per-cwd extra roots for cwd not present in skills/list cwds"
-                );
-                continue;
-            }
-
-            let mut valid_extra_roots = Vec::new();
-            for root in entry.extra_user_roots {
-                let root =
-                    AbsolutePathBuf::from_absolute_path_checked(root.as_path()).map_err(|_| {
-                        invalid_request(format!(
-                            "skills/list perCwdExtraUserRoots extraUserRoots paths must be absolute: {}",
-                            root.display()
-                        ))
-                    })?;
-                valid_extra_roots.push(root);
-            }
-            extra_roots_by_cwd
-                .entry(entry.cwd)
-                .or_default()
-                .extend(valid_extra_roots);
-        }
-
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        let auth = self.auth_manager.auth().await;
-        let workspace_codex_plugins_enabled = self
-            .workspace_codex_plugins_enabled(&config, auth.as_ref())
-            .await;
-        let skills_manager = self.thread_manager.skills_manager();
+        let skills_service = self.thread_manager.skills_service();
         let plugins_manager = self.thread_manager.plugins_manager();
+        if force_reload {
+            plugins_manager.clear_cache();
+            skills_service.clear_cache();
+        }
         let fs = self
             .thread_manager
             .environment_manager()
             .default_environment()
             .map(|environment| environment.get_filesystem());
+        let skills_request = skills_service.for_request();
         let mut data = futures::stream::iter(cwds.into_iter().enumerate())
             .map(|(index, cwd)| {
-                let config = &config;
-                let extra_roots_by_cwd = &extra_roots_by_cwd;
                 let fs = fs.clone();
-                let plugins_manager = &plugins_manager;
-                let skills_manager = &skills_manager;
+                let skills_request = &skills_request;
+                let plugins_manager = Arc::clone(&plugins_manager);
                 async move {
-                    let (cwd_abs, config_layer_stack) = match self.resolve_cwd_config(&cwd).await {
+                    let config = match self.load_latest_config(Some(cwd.clone())).await {
                         Ok(resolved) => resolved,
-                        Err(message) => {
+                        Err(error) => {
                             let error_path = cwd.clone();
                             return (
                                 index,
@@ -452,42 +599,43 @@ impl CatalogRequestProcessor {
                                     skills: Vec::new(),
                                     errors: vec![codex_app_server_protocol::SkillErrorInfo {
                                         path: error_path,
-                                        message,
+                                        message: error.message,
                                     }],
                                 },
                             );
                         }
                     };
-                    let extra_roots = extra_roots_by_cwd
-                        .get(&cwd)
-                        .map_or(&[][..], std::vec::Vec::as_slice);
-                    let effective_skill_roots = if workspace_codex_plugins_enabled {
-                        let plugins_input = config.plugins_config_input();
-                        plugins_manager
-                            .effective_skill_roots_for_layer_stack(
-                                &config_layer_stack,
-                                &plugins_input,
-                            )
-                            .await
-                    } else {
-                        Vec::new()
+                    let plugins_input = config.plugins_config_input();
+                    let plugins = plugins_manager.plugins_for_config(&plugins_input).await;
+                    let plugin_skill_snapshots =
+                        plugins_manager.plugin_skill_snapshots_for_config(&plugins_input);
+                    let skills_input = codex_skills_extension::HostSkillsLoadInput::new(
+                        config.cwd.clone(),
+                        plugins.effective_plugin_skill_roots(),
+                        config.config_layer_stack,
+                    )
+                    .with_plugin_skill_snapshots(plugin_skill_snapshots);
+                    let skills_input = match self
+                        .thread_manager
+                        .environment_manager()
+                        .default_environment_id()
+                    {
+                        Some(environment_id) => skills_input.with_environment_id(environment_id),
+                        None => skills_input,
                     };
-                    let skills_input = codex_core::skills::SkillsLoadInput::new(
-                        cwd_abs.clone(),
-                        effective_skill_roots,
-                        config_layer_stack,
-                        config.bundled_skills_enabled(),
-                    );
-                    let outcome = skills_manager
-                        .skills_for_cwd_with_extra_user_roots(
-                            &skills_input,
-                            force_reload,
-                            extra_roots,
-                            fs,
-                        )
+                    let snapshot = skills_request
+                        .snapshot_for_cwd(&skills_input, force_reload, fs)
                         .await;
+                    let outcome = snapshot.outcome();
                     let errors = errors_to_info(&outcome.errors);
-                    let skills = skills_to_info(&outcome.skills, &outcome.disabled_paths);
+                    let mut skills = skills_to_info(&outcome.skills, &outcome.disabled_paths);
+                    // The bundled directory is shared by projects with different features.
+                    if !config.features.enabled(Feature::ConfigTools) {
+                        skills.retain(|skill| {
+                            skill.scope != codex_app_server_protocol::SkillScope::System
+                                || skill.name != codex_skills::SETTINGS_SKILL_NAME
+                        });
+                    }
                     (
                         index,
                         codex_app_server_protocol::SkillsListEntry {
@@ -506,19 +654,59 @@ impl CatalogRequestProcessor {
         Ok(SkillsListResponse { data })
     }
 
-    /// Handle `hooks/list` by resolving hooks for each requested cwd.
+    async fn skills_extra_roots_set_response(
+        &self,
+        params: SkillsExtraRootsSetParams,
+    ) -> Result<SkillsExtraRootsSetResponse, JSONRPCErrorError> {
+        let SkillsExtraRootsSetParams { extra_roots } = params;
+        self.skills_watcher
+            .register_runtime_extra_roots(&extra_roots);
+        self.thread_manager
+            .skills_service()
+            .set_extra_roots(extra_roots);
+        self.outgoing
+            .send_server_notification(ServerNotification::SkillsChanged(
+                codex_app_server_protocol::SkillsChangedNotification {},
+            ))
+            .await;
+        Ok(SkillsExtraRootsSetResponse {})
+    }
+
+    /// Resolve a loaded thread's hook inventory, or inspect configuration for each requested cwd.
     async fn hooks_list_response(
         &self,
         params: HooksListParams,
     ) -> Result<HooksListResponse, JSONRPCErrorError> {
-        let HooksListParams { cwds } = params;
+        let HooksListParams { cwds, thread_id } = params;
+        if let Some(thread_id) = thread_id {
+            if !cwds.is_empty() {
+                return Err(invalid_request("specify either threadId or cwds"));
+            }
+            let thread_id = ThreadId::from_string(&thread_id)
+                .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+            let thread = self
+                .thread_manager
+                .get_thread(thread_id)
+                .await
+                .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+            let cwd = thread.config_snapshot().await.cwd().to_path_buf();
+            let hooks = thread.list_hooks();
+            return Ok(HooksListResponse {
+                data: vec![codex_app_server_protocol::HooksListEntry {
+                    cwd,
+                    hooks: hooks_to_info(&hooks.hooks),
+                    warnings: hooks.warnings,
+                    errors: Vec::new(),
+                }],
+            });
+        }
+
         let cwds = if cwds.is_empty() {
             vec![self.config.cwd.to_path_buf()]
         } else {
             cwds
         };
 
-        let auth = self.auth_manager.auth().await;
         let plugins_manager = self.thread_manager.plugins_manager();
         let mut data = Vec::new();
         for cwd in cwds {
@@ -546,31 +734,28 @@ impl CatalogRequestProcessor {
                     continue;
                 }
             };
-            let workspace_codex_plugins_enabled = self
-                .workspace_codex_plugins_enabled(&config, auth.as_ref())
-                .await;
-            let plugins_enabled =
-                config.features.enabled(Feature::Plugins) && workspace_codex_plugins_enabled;
-            let plugin_outcome = if plugins_enabled && config.features.enabled(Feature::PluginHooks)
-            {
+            let hooks_enabled = config.features.enabled(Feature::CodexHooks);
+            let plugin_hooks = if hooks_enabled && config.features.enabled(Feature::Plugins) {
                 let plugins_input = config.plugins_config_input();
-                plugins_manager
-                    .plugins_for_layer_stack(
-                        &config.config_layer_stack,
-                        &plugins_input,
-                        /*plugin_hooks_feature_enabled*/ true,
-                    )
-                    .await
+                let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
+                codex_core_plugins::PluginHookLoadOutcome {
+                    hook_sources: plugin_outcome.effective_plugin_hook_sources(),
+                    hook_load_warnings: plugin_outcome.effective_plugin_hook_warnings(),
+                }
             } else {
-                PluginLoadOutcome::default()
+                codex_core_plugins::PluginHookLoadOutcome::default()
             };
-            let hooks = codex_hooks::list_hooks(codex_hooks::HooksConfig {
-                feature_enabled: config.features.enabled(Feature::CodexHooks),
+            let hooks_config = codex_hooks::HooksConfig {
+                feature_enabled: hooks_enabled,
+                bypass_hook_trust: config.bypass_hook_trust,
                 config_layer_stack: Some(config.config_layer_stack),
-                plugin_hook_sources: plugin_outcome.effective_plugin_hook_sources(),
-                plugin_hook_load_warnings: plugin_outcome.effective_plugin_hook_warnings(),
+                plugin_hook_sources: plugin_hooks.hook_sources,
+                plugin_hook_load_warnings: plugin_hooks.hook_load_warnings,
                 ..Default::default()
-            });
+            };
+            let hooks = tokio::task::spawn_blocking(move || codex_hooks::list_hooks(hooks_config))
+                .await
+                .map_err(|err| internal_error(format!("hook discovery task failed: {err}")))?;
             data.push(codex_app_server_protocol::HooksListEntry {
                 cwd,
                 hooks: hooks_to_info(&hooks.hooks),
@@ -611,7 +796,7 @@ impl CatalogRequestProcessor {
             .await
             .map(|()| {
                 self.thread_manager.plugins_manager().clear_cache();
-                self.thread_manager.skills_manager().clear_cache();
+                self.thread_manager.skills_service().clear_cache();
                 SkillsConfigWriteResponse {
                     effective_enabled: enabled,
                 }

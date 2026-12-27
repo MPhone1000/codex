@@ -1,8 +1,9 @@
-use schemars::JsonSchema;
+use crate::JsonSchema;
+use crate::TS;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use ts_rs::TS;
+use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +15,17 @@ pub struct ExperimentalFeatureListParams {
     /// Optional page size; defaults to a reasonable server-side value.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
+    /// Optional loaded thread id. Pass this when showing feature state for an
+    /// existing thread so enablement is computed from that thread's refreshed
+    /// config, including project-local config for the thread's cwd.
+    #[ts(optional = nullable)]
+    pub thread_id: Option<String>,
+    /// Restrict the catalog to these names before pagination. Unknown names are ignored.
+    #[ts(optional = nullable)]
+    pub names: Option<BTreeSet<String>>,
+    /// Return this page in `states` instead of `data`, keeping any display text.
+    #[ts(optional = nullable)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -59,10 +71,25 @@ pub struct ExperimentalFeature {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ExperimentalFeatureListResponse {
+    /// Full feature records, empty in compact mode.
     pub data: Vec<ExperimentalFeature>,
+    /// Compact rows in catalog order. Omitted for a regular or empty page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<_>", optional)]
+    pub states: Vec<ExperimentalFeatureState>,
     /// Opaque cursor to pass to the next call to continue after the last item.
     /// If None, there are no more items to return.
     pub next_cursor: Option<String>,
+}
+
+/// `[name, stage, enabled, defaultEnabled]` when all display fields are null,
+/// otherwise the complete feature record.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(untagged, export_to = "v2/")]
+pub enum ExperimentalFeatureState {
+    State(String, ExperimentalFeatureStage, bool, bool),
+    Full(ExperimentalFeature),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]

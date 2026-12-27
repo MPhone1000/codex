@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
-use codex_config::ConfigLayerStackOrdering;
 use codex_config::HookStateToml;
 use codex_config::TomlValue;
 
@@ -13,7 +12,7 @@ use codex_config::TomlValue;
 /// disabled layers, to match the skills config behavior. Project, managed, and
 /// plugin layers can discover hooks, but they do not get to write user hook
 /// state.
-pub(crate) fn hook_states_from_stack(
+pub fn hook_states_from_stack(
     config_layer_stack: Option<&ConfigLayerStack>,
 ) -> HashMap<String, HookStateToml> {
     let Some(config_layer_stack) = config_layer_stack else {
@@ -21,10 +20,7 @@ pub(crate) fn hook_states_from_stack(
     };
 
     let mut states: HashMap<String, HookStateToml> = HashMap::new();
-    for layer in config_layer_stack.get_layers(
-        ConfigLayerStackOrdering::LowestPrecedenceFirst,
-        /*include_disabled*/ true,
-    ) {
+    for layer in config_layer_stack.all_layers_low_to_high() {
         if !matches!(
             layer.name,
             ConfigLayerSource::User { .. } | ConfigLayerSource::SessionFlags
@@ -63,6 +59,9 @@ pub(crate) fn hook_states_from_stack(
             if let Some(trusted_hash) = state.trusted_hash {
                 effective_state.trusted_hash = Some(trusted_hash);
             }
+            if let Some(trusted_content_hash) = state.trusted_content_hash {
+                effective_state.trusted_content_hash = Some(trusted_content_hash);
+            }
         }
     }
 
@@ -87,6 +86,7 @@ mod tests {
                 ConfigLayerEntry::new(
                     ConfigLayerSource::User {
                         file: test_path_buf("/tmp/config.toml").abs(),
+                        profile: None,
                     },
                     config_with_hook_override(key, Some(/*enabled*/ false)),
                 ),
@@ -107,6 +107,7 @@ mod tests {
                 HookStateToml {
                     enabled: Some(true),
                     trusted_hash: None,
+                    trusted_content_hash: None,
                 },
             )])
         );
@@ -120,12 +121,14 @@ mod tests {
                 ConfigLayerEntry::new(
                     ConfigLayerSource::User {
                         file: test_path_buf("/tmp/config.toml").abs(),
+                        profile: None,
                     },
                     config_with_hook_state(
                         key,
                         HookStateToml {
                             enabled: Some(/*enabled*/ false),
                             trusted_hash: None,
+                            trusted_content_hash: None,
                         },
                     ),
                 ),
@@ -136,6 +139,7 @@ mod tests {
                         HookStateToml {
                             enabled: None,
                             trusted_hash: Some("sha256:trusted".to_string()),
+                            trusted_content_hash: None,
                         },
                     ),
                 ),
@@ -152,6 +156,7 @@ mod tests {
                 HookStateToml {
                     enabled: Some(false),
                     trusted_hash: Some("sha256:trusted".to_string()),
+                    trusted_content_hash: None,
                 },
             )])
         );
@@ -175,6 +180,7 @@ mod tests {
             vec![ConfigLayerEntry::new(
                 ConfigLayerSource::User {
                     file: test_path_buf("/tmp/config.toml").abs(),
+                    profile: None,
                 },
                 config,
             )],
@@ -190,6 +196,7 @@ mod tests {
                 HookStateToml {
                     enabled: Some(false),
                     trusted_hash: None,
+                    trusted_content_hash: None,
                 },
             )])
         );
@@ -215,6 +222,7 @@ mod tests {
             vec![ConfigLayerEntry::new(
                 ConfigLayerSource::User {
                     file: test_path_buf("/tmp/config.toml").abs(),
+                    profile: None,
                 },
                 config,
             )],
@@ -230,6 +238,7 @@ mod tests {
                 HookStateToml {
                     enabled: Some(false),
                     trusted_hash: None,
+                    trusted_content_hash: None,
                 },
             )])
         );
@@ -241,6 +250,7 @@ mod tests {
             HookStateToml {
                 enabled,
                 trusted_hash: None,
+                trusted_content_hash: None,
             },
         )
     }

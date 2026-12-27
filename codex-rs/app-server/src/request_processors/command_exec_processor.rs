@@ -1,10 +1,18 @@
 use super::*;
+use codex_core::exec_env::inject_apply_patch_env;
+use codex_core::windows_sandbox::local_binding_policy_for_sandbox;
+use codex_protocol::shell_environment::is_non_inheritable_env_var;
+use codex_sandboxing::managed_proxy_routing_for_windows_sandbox;
+use codex_utils_absolute_path::AbsolutePathBufGuard;
+use codex_utils_path_uri::PathUri;
 
 #[derive(Clone)]
 pub(crate) struct CommandExecRequestProcessor {
     arg0_paths: Arg0DispatchPaths,
     config: Arc<Config>,
     outgoing: Arc<OutgoingMessageSender>,
+    config_manager: ConfigManager,
+    environment_manager: Arc<EnvironmentManager>,
     command_exec_manager: CommandExecManager,
 }
 
@@ -13,11 +21,15 @@ impl CommandExecRequestProcessor {
         arg0_paths: Arg0DispatchPaths,
         config: Arc<Config>,
         outgoing: Arc<OutgoingMessageSender>,
+        config_manager: ConfigManager,
+        environment_manager: Arc<EnvironmentManager>,
     ) -> Self {
         Self {
             arg0_paths,
             config,
             outgoing,
+            config_manager,
+            environment_manager,
             command_exec_manager: CommandExecManager::default(),
         }
     }
@@ -27,6 +39,7 @@ impl CommandExecRequestProcessor {
         request_id: &ConnectionRequestId,
         params: CommandExecParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.require_local_environment()?;
         self.exec_one_off_command(request_id, params)
             .await
             .map(|()| None)
@@ -69,6 +82,14 @@ impl CommandExecRequestProcessor {
         self.command_exec_manager
             .connection_closed(connection_id)
             .await;
+    }
+
+    fn require_local_environment(&self) -> Result<(), JSONRPCErrorError> {
+        self.environment_manager
+            .try_local_environment()
+            .is_some()
+            .then_some(())
+            .ok_or_else(|| internal_error("local environment is not configured"))
     }
 
     async fn exec_one_off_command(
@@ -148,34 +169,14 @@ impl CommandExecRequestProcessor {
                 }
             }
         }
+        env.retain(|name, _| !is_non_inheritable_env_var(name));
+        inject_apply_patch_env(&mut env);
         let timeout_ms = match timeout_ms {
             Some(timeout_ms) => match u64::try_from(timeout_ms) {
                 Ok(timeout_ms) => Some(timeout_ms),
                 Err(_) => {
                     return Err(invalid_params(format!(
                         "command/exec timeoutMs must be non-negative, got {timeout_ms}"
-                    )));
-                }
-            },
-            None => None,
-        };
-        let managed_network_requirements_enabled =
-            self.config.managed_network_requirements_enabled();
-        let started_network_proxy = match self.config.permissions.network.as_ref() {
-            Some(spec) => match spec
-                .start_proxy(
-                    self.config.permissions.permission_profile.get(),
-                    /*policy_decider*/ None,
-                    /*blocked_request_observer*/ None,
-                    managed_network_requirements_enabled,
-                    NetworkProxyAuditMetadata::default(),
-                )
-                .await
-            {
-                Ok(started) => Some(started),
-                Err(err) => {
-                    return Err(internal_error(format!(
-                        "failed to start managed network proxy: {err}"
                     )));
                 }
             },
@@ -200,10 +201,162 @@ impl CommandExecRequestProcessor {
         } else {
             ExecCapturePolicy::ShellTool
         };
-        let sandbox_cwd = if permission_profile.is_some() {
+        let mut sandbox_cwd = if permission_profile.is_some() {
             cwd.clone()
         } else {
             self.config.cwd.clone()
+        };
+        let (
+            effective_permission_profile,
+            network_proxy_spec,
+            network_proxy_permission_profile,
+            managed_network_requirements_enabled,
+            windows_sandbox_workspace_roots,
+        ) = if let Some(permission_profile) = permission_profile {
+            let overrides = ConfigOverrides {
+                cwd: Some(cwd.to_path_buf()),
+                default_permissions: Some(permission_profile),
+                ..Default::default()
+            };
+            let config = self
+                .config_manager
+                .load_for_cwd(
+                    /*request_overrides*/ None,
+                    overrides,
+                    Some(self.config.cwd.to_path_buf()),
+                )
+                .await
+                .map_err(|err| invalid_request(format!("invalid permission profile: {err}")))?;
+            if let Some(warning) = config.startup_warnings.iter().find(|warning| {
+                warning.contains("Configured value for `permission_profile` is disallowed")
+            }) {
+                return Err(invalid_request(format!(
+                    "invalid permission profile: {warning}"
+                )));
+            }
+            (
+                config.permissions.effective_permission_profile(),
+                config.permissions.network.clone(),
+                config.permissions.permission_profile().clone(),
+                config.managed_network_requirements_enabled(),
+                config.effective_workspace_roots(),
+            )
+        } else if let Some(policy) = sandbox_policy {
+            let requirements = self
+                .config_manager
+                .load_managed_requirements()
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            let managed = ConfigManager::legacy_profile_id(&requirements, &policy)?.is_some();
+            let policy = policy
+                .try_to_core()
+                .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
+            if let codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
+                writable_roots, ..
+            } = &policy
+            {
+                if managed
+                    && writable_roots
+                        .iter()
+                        .any(|root| !self.config.workspace_roots.contains(root))
+                {
+                    return Err(invalid_request(
+                        "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                    ));
+                }
+                // WorkspaceWrite implicitly grants its policy cwd. When the launcher
+                // started in home, use the selected project without granting an
+                // arbitrary command cwd or dropping an explicit home grant.
+                if cwd != self.config.cwd
+                    && let Some(home) = AbsolutePathBufGuard::home_directory()
+                    && let Ok(home) = AbsolutePathBuf::try_from(home)
+                    && let launch_dir = self
+                        .config
+                        .cwd
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.config.cwd.clone())
+                    && home.canonicalize().unwrap_or(home) == launch_dir
+                {
+                    let command_dir = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                    let roots = if writable_roots.is_empty() {
+                        &self.config.workspace_roots
+                    } else {
+                        writable_roots
+                    };
+                    let roots = roots
+                        .iter()
+                        .map(|root| (root, root.canonicalize().unwrap_or_else(|_| root.clone())))
+                        .collect::<Vec<_>>();
+                    if (writable_roots.is_empty()
+                        || roots.iter().all(|(_, root)| root != &launch_dir))
+                        && let Some((project, _)) = roots
+                            .into_iter()
+                            .filter(|(root, resolved)| {
+                                !launch_dir.starts_with(resolved)
+                                    && (cwd.starts_with(root) || command_dir.starts_with(resolved))
+                            })
+                            .max_by_key(|(_, root)| root.components().count())
+                    {
+                        sandbox_cwd = project.clone();
+                    }
+                }
+            }
+            let mut permissions = self.config.permissions.clone();
+            permissions
+                .set_legacy_sandbox_policy(policy, &sandbox_cwd)
+                .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
+            let workspace_roots = if sandbox_cwd == self.config.cwd {
+                self.config.effective_workspace_roots()
+            } else {
+                permissions
+                    .workspace_roots()
+                    .iter()
+                    .map(PathUri::from_abs_path)
+                    .collect()
+            };
+            (
+                permissions.effective_permission_profile(),
+                self.config.permissions.network.clone(),
+                self.config.permissions.permission_profile().clone(),
+                self.config.managed_network_requirements_enabled(),
+                workspace_roots,
+            )
+        } else {
+            (
+                self.config.permissions.effective_permission_profile(),
+                self.config.permissions.network.clone(),
+                self.config.permissions.permission_profile().clone(),
+                self.config.managed_network_requirements_enabled(),
+                self.config.effective_workspace_roots(),
+            )
+        };
+        let started_network_proxy = match network_proxy_spec.as_ref() {
+            Some(spec) => match spec
+                .start_proxy(
+                    codex_core::NetworkProxyHosting::Local,
+                    &network_proxy_permission_profile,
+                    managed_proxy_routing_for_windows_sandbox(
+                        self.config.effective_local_windows_sandbox_type(),
+                    ),
+                    local_binding_policy_for_sandbox(
+                        self.config.effective_local_windows_sandbox_type(),
+                        Some(std::env::consts::OS),
+                    ),
+                    /*policy_decider*/ None,
+                    /*blocked_request_observer*/ None,
+                    managed_network_requirements_enabled,
+                    NetworkProxyAuditMetadata::default(),
+                )
+                .await
+            {
+                Ok(started) => Some(started),
+                Err(err) => {
+                    return Err(internal_error(format!(
+                        "failed to start managed network proxy: {err}"
+                    )));
+                }
+            },
+            None => None,
         };
         let exec_params = ExecParams {
             command,
@@ -214,62 +367,11 @@ impl CommandExecRequestProcessor {
             network: started_network_proxy
                 .as_ref()
                 .map(codex_core::config::StartedNetworkProxy::proxy),
+            network_environment_id: None,
             sandbox_permissions: SandboxPermissions::UseDefault,
             windows_sandbox_level,
-            windows_sandbox_private_desktop: self
-                .config
-                .permissions
-                .windows_sandbox_private_desktop,
             justification: None,
             arg0: None,
-        };
-
-        let effective_permission_profile = if let Some(permission_profile) = permission_profile {
-            let permission_profile =
-                codex_protocol::models::PermissionProfile::from(permission_profile);
-            let (mut file_system_sandbox_policy, network_sandbox_policy) =
-                permission_profile.to_runtime_permissions();
-            let configured_file_system_sandbox_policy =
-                self.config.permissions.file_system_sandbox_policy();
-            Self::preserve_configured_deny_read_restrictions(
-                &mut file_system_sandbox_policy,
-                &configured_file_system_sandbox_policy,
-            );
-            let effective_permission_profile =
-                codex_protocol::models::PermissionProfile::from_runtime_permissions_with_enforcement(
-                    permission_profile.enforcement(),
-                    &file_system_sandbox_policy,
-                    network_sandbox_policy,
-                );
-            self.config
-                .permissions
-                .permission_profile
-                .can_set(&effective_permission_profile)
-                .map_err(|err| invalid_request(format!("invalid permission profile: {err}")))?;
-            effective_permission_profile
-        } else if let Some(policy) = sandbox_policy.map(|policy| policy.to_core()) {
-            self.config
-                .permissions
-                .can_set_legacy_sandbox_policy(&policy, &sandbox_cwd)
-                .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
-            let file_system_sandbox_policy =
-                codex_protocol::permissions::FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(&policy, &sandbox_cwd);
-            let network_sandbox_policy =
-                codex_protocol::permissions::NetworkSandboxPolicy::from(&policy);
-            let permission_profile =
-                codex_protocol::models::PermissionProfile::from_runtime_permissions_with_enforcement(
-                    codex_protocol::models::SandboxEnforcement::from_legacy_sandbox_policy(&policy),
-                    &file_system_sandbox_policy,
-                    network_sandbox_policy,
-                );
-            self.config
-                .permissions
-                .permission_profile
-                .can_set(&permission_profile)
-                .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
-            permission_profile
-        } else {
-            self.config.permissions.permission_profile()
         };
 
         let codex_linux_sandbox_exe = self.arg0_paths.codex_linux_sandbox_exe.clone();
@@ -287,9 +389,13 @@ impl CommandExecRequestProcessor {
             exec_params,
             &effective_permission_profile,
             &sandbox_cwd,
+            windows_sandbox_workspace_roots.as_slice(),
             &codex_linux_sandbox_exe,
+            &self.arg0_paths.codex_self_exe,
+            self.config.effective_local_windows_sandbox_type(),
             use_legacy_landlock,
         )
+        .await
         .map_err(|err| internal_error(format!("exec failed: {err}")))?;
         self.command_exec_manager
             .start(StartCommandExecParams {
@@ -306,16 +412,4 @@ impl CommandExecRequestProcessor {
             })
             .await
     }
-
-    fn preserve_configured_deny_read_restrictions(
-        file_system_sandbox_policy: &mut FileSystemSandboxPolicy,
-        configured_file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    ) {
-        file_system_sandbox_policy
-            .preserve_deny_read_restrictions_from(configured_file_system_sandbox_policy);
-    }
 }
-
-#[cfg(test)]
-#[path = "command_exec_processor_tests.rs"]
-mod command_exec_processor_tests;

@@ -21,6 +21,11 @@ on:
         required: false
         default: true
         type: boolean
+      expected_main_sha:
+        description: Optional reviewed main SHA. After publication, sync main to the pinned release tree.
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -64,11 +69,13 @@ jobs:
             internal_tag="internal-${upstream_tag}"
           fi
 
-          echo "internal_tag=${internal_tag}" >> "$GITHUB_OUTPUT"
-          echo "upstream_tag=${upstream_tag}" >> "$GITHUB_OUTPUT"
-          echo "version=${upstream_tag#rust-v}" >> "$GITHUB_OUTPUT"
-          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
-          echo "release_ref=${release_ref}" >> "$GITHUB_OUTPUT"
+          {
+            echo "internal_tag=${internal_tag}"
+            echo "upstream_tag=${upstream_tag}"
+            echo "version=${upstream_tag#rust-v}"
+            echo "publish=${publish}"
+            echo "release_ref=${release_ref}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
@@ -78,6 +85,9 @@ jobs:
     defaults:
       run:
         working-directory: codex-rs
+    env:
+      # macOS release packages archive packed dSYM bundles before stripping.
+      CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: ${{ contains(matrix.target, 'apple-darwin') && 'packed' || 'off' }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,21 +108,37 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.meta.outputs.release_ref }}
 
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
       - name: Install Linux build dependencies
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -y
-          packages=(pkg-config libcap-dev)
+          packages=(binutils pkg-config libcap-dev)
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-musl" ]]; then
             packages+=(libubsan1)
           fi
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
 
-      - uses: dtolnay/rust-toolchain@1.93.0
-        with:
-          targets: ${{ matrix.target }}
+      - name: Install Rust toolchain with retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$toolchain" --target "${{ matrix.target }}" --profile minimal --component clippy --component rustfmt --component rust-src --no-self-update; then
+              rustup default "$toolchain"
+              break
+            fi
+            if [[ "${attempt}" == 3 ]]; then
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
 
       - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
         name: Use hermetic Cargo home (musl)
@@ -135,6 +161,7 @@ jobs:
         name: Install musl build tools
         env:
           TARGET: ${{ matrix.target }}
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
         run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-musl-build-tools.sh"
 
       - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
@@ -161,24 +188,13 @@ jobs:
           echo "RUSTC_WORKSPACE_WRAPPER=" >> "$GITHUB_ENV"
 
       - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
-        name: Clear sanitizer flags (musl)
+        name: Clear native sanitizer flags (musl)
         shell: bash
         run: |
           set -euo pipefail
           # Avoid problematic aws-lc jitter entropy code path on musl builders.
-          echo "AWS_LC_SYS_NO_JITTER_ENTROPY=1" >> "$GITHUB_ENV"
           target_no_jitter="AWS_LC_SYS_NO_JITTER_ENTROPY_${{ matrix.target }}"
           target_no_jitter="${target_no_jitter//-/_}"
-          echo "${target_no_jitter}=1" >> "$GITHUB_ENV"
-
-          echo "RUSTFLAGS=" >> "$GITHUB_ENV"
-          echo "CARGO_ENCODED_RUSTFLAGS=" >> "$GITHUB_ENV"
-          echo "RUSTDOCFLAGS=" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_RUSTFLAGS=" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=" >> "$GITHUB_ENV"
 
           sanitize_flags() {
             local input="$1"
@@ -190,8 +206,12 @@ jobs:
 
           cflags="$(sanitize_flags "${CFLAGS-}")"
           cxxflags="$(sanitize_flags "${CXXFLAGS-}")"
-          echo "CFLAGS=${cflags}" >> "$GITHUB_ENV"
-          echo "CXXFLAGS=${cxxflags}" >> "$GITHUB_ENV"
+          {
+            echo "AWS_LC_SYS_NO_JITTER_ENTROPY=1"
+            echo "${target_no_jitter}=1"
+            echo "CFLAGS=${cflags}"
+            echo "CXXFLAGS=${cxxflags}"
+          } >> "$GITHUB_ENV"
 
       - name: Verify Cargo version matches upstream release
         shell: bash
@@ -204,29 +224,84 @@ jobs:
             exit 1
           }
 
-      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl' }}
-        name: Configure musl rusty_v8 artifact overrides
-        env:
-          TARGET: ${{ matrix.target }}
+      - name: Configure rusty_v8 artifact overrides and verify checksums
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Stage rusty_v8 without native submodules
+        if: ${{ runner.os == 'macOS' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          version="$(python3 "${GITHUB_WORKSPACE}/.github/scripts/rusty_v8_bazel.py" resolved-v8-crate-version)"
-          release_tag="rusty-v8-v${version}"
-          base_url="https://github.com/openai/codex/releases/download/${release_tag}"
-          archive="https://github.com/openai/codex/releases/download/rusty-v8-v${version}/librusty_v8_release_${TARGET}.a.gz"
-          binding_dir="${RUNNER_TEMP}/rusty_v8"
-          binding_path="${binding_dir}/src_binding_release_${TARGET}.rs"
-          mkdir -p "${binding_dir}"
-          curl -fsSL "${base_url}/src_binding_release_${TARGET}.rs" -o "${binding_path}"
-          echo "RUSTY_V8_ARCHIVE=${archive}" >> "$GITHUB_ENV"
-          echo "RUSTY_V8_SRC_BINDING_PATH=${binding_path}" >> "$GITHUB_ENV"
+        run: python3 "${GITHUB_WORKSPACE}/.github/scripts/prebuilt_v8_source.py"
 
       - name: Build release binaries
         shell: bash
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           set -euo pipefail
-          cargo build --locked --target "${{ matrix.target }}" --release --bin codex --bin codex-responses-api-proxy
+          target="${{ matrix.target }}"
+          for attempt in 1 2 3; do
+            if cargo fetch --locked --target "${target}"; then
+              break
+            fi
+            if [[ "${attempt}" == 3 ]]; then
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+          if [[ "${target}" == *"-linux-"* ]]; then
+            # Keep the hosted Linux runners under their memory ceiling during late release linking.
+            export CARGO_PROFILE_RELEASE_LTO=false
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            if [[ "$target" == x86_64-unknown-linux-musl ]]; then
+              # Even an empty encoded value takes precedence over the toolchain's RUSTFLAGS.
+              unset CARGO_ENCODED_RUSTFLAGS
+              if [[ "${RUSTFLAGS:-}" != *"-fuse-ld=lld"* ]]; then
+                echo "::error::Missing upstream musl release linker flags"
+                exit 1
+              fi
+              # Disable even local ThinLTO and cap LLD independently of Cargo's --jobs.
+              export CARGO_PROFILE_RELEASE_LTO=off
+              export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,--threads=1"
+              ld.lld --version
+              echo "musl RUSTFLAGS=$RUSTFLAGS"
+
+              # Report resource pressure during long links without printing command arguments.
+              python3 -u - <<'PY' &
+          import subprocess
+          import time
+          from pathlib import Path
+
+          while True:
+              print("::group::musl build resources", time.strftime("%H:%M:%S UTC", time.gmtime()))
+              subprocess.run(["free", "-h"])
+              subprocess.run(["df", "-h", "."])
+              subprocess.run(["ps", "-C", "cargo,rustc,ld,ld.lld,ld.lld-18,zig",
+                              "-o", "pid,comm,etime,%cpu,rss", "--sort=-rss"])
+              events = Path("/sys/fs/cgroup/memory.events")
+              if events.is_file():
+                  print(events.read_text().strip())
+              print("::endgroup::")
+              time.sleep(120)
+          PY
+              monitor=$!
+              trap 'kill "$monitor" 2>/dev/null || true; wait "$monitor" 2>/dev/null || true' EXIT
+            fi
+            cargo build --locked --target "${target}" --release --jobs 1 --bin bwrap
+            bwrap_path="target/${target}/release/bwrap"
+            # The CLI verifies the exact bytes of the bundled helper.
+            strip --strip-debug --strip-unneeded "${bwrap_path}"
+            export CODEX_BWRAP_SHA256
+            CODEX_BWRAP_SHA256="$(sha256sum "${bwrap_path}" | cut -d ' ' -f 1)"
+            echo "CODEX_BWRAP_SHA256=${CODEX_BWRAP_SHA256}" >> "$GITHUB_ENV"
+            cargo build --locked --target "${target}" --release --jobs 1 --bin codex-responses-api-proxy
+            cargo build --locked --target "${target}" --release --jobs 1 --bin codex
+            cargo build --locked --target "${target}" --release --jobs 1 --bin codex-code-mode-host
+            cargo build --locked --target "${target}" --release --jobs 1 --bin codex-exec-server
+          else
+            cargo build --locked --target "${target}" --release --bin codex --bin codex-code-mode-host --bin codex-exec-server --bin codex-responses-api-proxy
+          fi
 
       - name: Stage internal release assets
         shell: bash
@@ -236,13 +311,78 @@ jobs:
           dest="dist/${{ matrix.target }}"
           mkdir -p "${dest}"
 
+          bash "${GITHUB_WORKSPACE}/.github/scripts/archive-release-symbols-and-strip-binaries.sh" \
+            --target "${{ matrix.target }}" \
+            --artifact-name "${{ matrix.target }}" \
+            --release-dir "${release_dir}" \
+            --archive-dir "${dest}" \
+            --binaries "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
+
           cp "${release_dir}/codex" "${dest}/codex"
+          cp "${release_dir}/codex-code-mode-host" "${dest}/codex-code-mode-host"
           cp "${release_dir}/codex-responses-api-proxy" "${dest}/codex-responses-api-proxy"
 
-          tar -C "${dest}" -czf "${dest}/codex-${{ matrix.target }}.tar.gz" codex
+          tar -C "${dest}" -czf "${dest}/codex-${{ matrix.target }}.tar.gz" codex codex-code-mode-host
           tar -C "${dest}" -czf "${dest}/codex-responses-api-proxy-${{ matrix.target }}.tar.gz" codex-responses-api-proxy
 
-          rm "${dest}/codex" "${dest}/codex-responses-api-proxy"
+          rm "${dest}/codex" "${dest}/codex-code-mode-host" "${dest}/codex-responses-api-proxy"
+
+      - name: Assemble complete CLI package
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          release_dir="target/${target}/release"
+          dest="dist/${target}"
+          package_asset="codex-package-${target}.tar.gz"
+          package_args=(
+            --target "${target}"
+            --variant codex
+            --package-version "${{ needs.meta.outputs.version }}"
+            --entrypoint-bin "${release_dir}/codex"
+            --code-mode-host-bin "${release_dir}/codex-code-mode-host"
+            --exec-server-bin "${release_dir}/codex-exec-server"
+            --package-dir "${RUNNER_TEMP}/internal-codex-package-${target}"
+            --archive-output "${dest}/${package_asset}"
+            --force
+          )
+          if [[ "${target}" == *"-linux-"* ]]; then
+            package_args+=(--bwrap-bin "${release_dir}/bwrap")
+          fi
+          export CODEX_REPO_ROOT="${GITHUB_WORKSPACE}"
+          python3 "${GITHUB_WORKSPACE}/scripts/build_codex_package.py" "${package_args[@]}"
+          if [[ "${target}" == *"-linux-"* ]]; then
+            printf '%s  %s\n' "${CODEX_BWRAP_SHA256}" "codex-resources/bwrap" | (
+              cd "${RUNNER_TEMP}/internal-codex-package-${target}"
+              sha256sum --check -
+            )
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${dest}" && sha256sum "${package_asset}") > "${dest}/${package_asset}.sha256"
+          else
+            (cd "${dest}" && shasum -a 256 "${package_asset}") > "${dest}/${package_asset}.sha256"
+          fi
+
+      - name: Smoke-test packaged daemon startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_dir="${RUNNER_TEMP}/internal-codex-package-${{ matrix.target }}"
+          "${package_dir}/bin/codex-exec-server" --version
+          smoke_home="$(mktemp -d "${RUNNER_TEMP}/codex-daemon-smoke.XXXXXX")"
+          export CODEX_HOME="${smoke_home}"
+          trap '"${package_dir}/bin/codex" app-server daemon stop >/dev/null 2>&1 || true' EXIT
+          python3 - "${package_dir}/bin/codex" <<'PY'
+          import subprocess
+          import sys
+
+          subprocess.run(
+              [sys.argv[1], "app-server", "daemon", "start"],
+              check=True,
+              timeout=90,
+          )
+          PY
+          test -f "${smoke_home}/packages/app-server-daemon/current/codex-package.json"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -259,6 +399,13 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.meta.outputs.release_ref }}
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Test internal package installer
+        run: python3 scripts/install/test_internal_install_sh.py
 
       - uses: actions/download-artifact@v8
         with:
@@ -290,6 +437,9 @@ jobs:
           cp codex-rs/core/config.schema.json dist/config.schema.json
           cp scripts/install/install.sh dist/install.sh
           cp scripts/install/install.ps1 dist/install.ps1
+          python3 scripts/install/build_ark_model_templates.py \
+            codex-rs/models-manager/models.json dist/ark-model-templates.tar.gz
+          (cd dist && sha256sum ark-model-templates.tar.gz > ark-model-templates.tar.gz.sha256)
 
       - name: Generate release notes
         id: notes
@@ -312,7 +462,7 @@ jobs:
               echo "- No fork-only patch commits found between upstream tag and release ref."
             else
               for commit in "${patch_commits[@]}"; do
-                git log -1 --format='- `%h` %s' "${commit}"
+                git log -1 --format="- \`%h\` %s" "${commit}"
               done
             fi
           } > "${notes_path}"
@@ -322,12 +472,13 @@ jobs:
         if: ${{ needs.meta.outputs.publish == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ needs.meta.outputs.version }}-internal
+          name: ${{ needs.meta.outputs.internal_tag == format('internal-{0}', needs.meta.outputs.upstream_tag) && format('{0}-internal', needs.meta.outputs.version) || needs.meta.outputs.internal_tag }}
           tag_name: ${{ needs.meta.outputs.internal_tag }}
           target_commitish: ${{ needs.meta.outputs.release_ref }}
           body_path: ${{ steps.notes.outputs.path }}
           files: dist/**
           prerelease: false
+          make_latest: true
 
       - name: Upload dry-run bundle
         if: ${{ needs.meta.outputs.publish != 'true' }}
@@ -335,3 +486,45 @@ jobs:
         with:
           name: internal-release-dry-run-${{ needs.meta.outputs.version }}
           path: dist/**
+
+  sync-main:
+    needs: [meta, bundle]
+    if: inputs.publish && inputs.expected_main_sha != '' && github.repository == 'MPhone1000/codex'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Sync the published tree without rewriting main or the candidate
+        shell: bash
+        env:
+          EXPECTED_MAIN: ${{ inputs.expected_main_sha }}
+          RELEASE_SHA: ${{ needs.meta.outputs.release_ref }}
+          RELEASE_TAG: ${{ needs.meta.outputs.internal_tag }}
+          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_MAIN" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_REF" == "refs/heads/candidate/queue/$UPSTREAM_TAG" ]]
+          [[ "$RELEASE_SHA" == "$GITHUB_SHA" ]]
+          [[ "$RELEASE_TAG" == "internal-$UPSTREAM_TAG" || "$RELEASE_TAG" == "internal-$UPSTREAM_TAG-"* ]]
+          [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$RELEASE_SHA" ]]
+          [[ "$(git rev-parse "refs/remotes/origin/candidate/queue/$UPSTREAM_TAG")" == "$RELEASE_SHA" ]]
+          current="$(git rev-parse refs/remotes/origin/main)"
+          if git merge-base --is-ancestor "$RELEASE_SHA" "$current"; then
+            echo "Release already present on main."
+            exit 0
+          fi
+          if [[ "$current" != "$EXPECTED_MAIN" ]]; then
+            echo "::error::main changed during the build; review it before syncing."
+            exit 1
+          fi
+          # Each candidate is based on a fresh upstream tag. Preserve both histories,
+          # but use the exact tested tree instead of merging obsolete fork patches.
+          git config user.name MPhone1000
+          git config user.email 25451973+MPhone1000@users.noreply.github.com
+          merge="$(git commit-tree "$RELEASE_SHA^{tree}" -p "$current" -p "$RELEASE_SHA" -m "Sync main to $RELEASE_TAG")"
+          git push origin "$merge:refs/heads/main"

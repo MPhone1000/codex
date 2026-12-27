@@ -2,8 +2,9 @@
 
 set -eu
 
-VERSION="${1:-latest}"
-REPOSITORY="${CODEX_INSTALL_REPOSITORY:-SDGLBL/codex}"
+VERSION="latest"
+INSTALL_PROVIDER="azure"
+REPOSITORY="${CODEX_INSTALL_REPOSITORY:-MPhone1000/codex}"
 RELEASE_TAG_PREFIX="${CODEX_INSTALL_RELEASE_TAG_PREFIX:-internal-rust-v}"
 RELEASE_TAG_OVERRIDE="${CODEX_INSTALL_RELEASE_TAG:-}"
 RELEASE_BASE_URL="${CODEX_INSTALL_RELEASE_BASE_URL:-https://github.com/$REPOSITORY/releases/download}"
@@ -12,14 +13,54 @@ LATEST_INSTALL_URL="${CODEX_INSTALL_LATEST_INSTALL_URL:-https://github.com/$REPO
 INSTALL_DIR=""
 INSTALL_AK=""
 INSTALL_AZURE_BASE_URL=""
-INSTALL_MODEL="${CODEX_INSTALL_MODEL:-}"
-SHOULD_BOOTSTRAP_INTERNAL_PROFILE="true"
+INSTALL_CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+DEFAULT_INSTALL_MODEL="gpt-5.4-2026-03-05"
+INSTALL_MODEL="${CODEX_INSTALL_MODEL:-$DEFAULT_INSTALL_MODEL}"
+CODEX_RUN_COMMAND="codex"
 path_action="already"
 path_profile=""
 
 step() {
   printf '==> %s\n' "$1"
 }
+
+usage() {
+  printf '%s\n' 'Usage: install.sh [--ark] [version]' \
+    '  --ark  Configure Ark as the default provider in config.toml.' \
+    '         Requires CODEX_INSTALL_ARK_MODEL, CODEX_INSTALL_ARK_BASE_URL and ARK_API_KEY at install time.' \
+    '         Set CODEX_INSTALL_ARK_MODEL_TEMPLATE to install an optional model catalog.'
+}
+
+parse_install_args() {
+  version_seen=false
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --ark)
+        INSTALL_PROVIDER="ark"
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      -*)
+        echo "Unknown installer option: $1" >&2
+        usage >&2
+        exit 1
+        ;;
+      *)
+        if [ "$version_seen" = true ]; then
+          usage >&2
+          exit 1
+        fi
+        VERSION="${1:-latest}"
+        version_seen=true
+        ;;
+    esac
+    shift
+  done
+}
+
+parse_install_args "$@"
 
 normalize_version() {
   case "$1" in
@@ -46,12 +87,20 @@ download_file() {
   output="$2"
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$output"
+    if [ -t 2 ]; then
+      curl -fL --progress-bar "$url" -o "$output"
+    else
+      curl -fsSL "$url" -o "$output"
+    fi
     return
   fi
 
   if command -v wget >/dev/null 2>&1; then
-    wget -q -O "$output" "$url"
+    if [ -t 2 ]; then
+      wget -O "$output" "$url"
+    else
+      wget -q -O "$output" "$url"
+    fi
     return
   fi
 
@@ -75,6 +124,35 @@ download_text() {
   echo "curl or wget is required to install Codex." >&2
   exit 1
 }
+
+verify_checksum() (
+  file="$1"
+  checksum_file="$2"
+  asset_name="${file##*/}"
+  expected_checksum="$(sed -n '1s/[[:space:]].*$//p' "$checksum_file")"
+  case "$expected_checksum" in
+    *[!0-9a-fA-F]* | "")
+      echo "Invalid checksum for $asset_name." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#expected_checksum}" -ne 64 ]; then
+    echo "Invalid checksum for $asset_name." >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_checksum="$(sha256sum <"$file" | sed 's/[[:space:]].*$//')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_checksum="$(shasum -a 256 <"$file" | sed 's/[[:space:]].*$//')"
+  else
+    echo "sha256sum or shasum is required to verify release assets." >&2
+    exit 1
+  fi
+  if [ "$actual_checksum" != "$expected_checksum" ]; then
+    echo "Checksum mismatch for $asset_name." >&2
+    exit 1
+  fi
+)
 
 tag_name_for_version() {
   printf '%s%s\n' "$RELEASE_TAG_PREFIX" "$1"
@@ -293,12 +371,6 @@ warn_if_crawl_url() {
 }
 
 prompt_for_install_config() {
-  has_internal_profile="false"
-  config_path="$HOME/.codex/config.toml"
-  if [ -f "$config_path" ] && grep -Eq '^[[:space:]]*\[profiles\.internal\][[:space:]]*$' "$config_path"; then
-    has_internal_profile="true"
-  fi
-
   if [ -n "${CODEX_INSTALL_AK:-}" ]; then
     INSTALL_AK="$CODEX_INSTALL_AK"
   fi
@@ -306,31 +378,14 @@ prompt_for_install_config() {
     INSTALL_AZURE_BASE_URL="$CODEX_INSTALL_AZURE_BASE_URL"
   fi
 
-  has_bootstrap_overrides="false"
-  if [ -n "$INSTALL_AK" ] || [ -n "$INSTALL_AZURE_BASE_URL" ] || [ -n "$INSTALL_MODEL" ]; then
-    has_bootstrap_overrides="true"
-  fi
-
-  if [ "$has_internal_profile" = "true" ] && [ "$has_bootstrap_overrides" = "false" ]; then
-    SHOULD_BOOTSTRAP_INTERNAL_PROFILE="false"
-    return
-  fi
-
   if [ -n "$INSTALL_AK" ] && [ -n "$INSTALL_AZURE_BASE_URL" ]; then
     warn_if_crawl_url "$INSTALL_AZURE_BASE_URL"
     return
   fi
 
-  if [ "$has_internal_profile" = "true" ]; then
-    if [ -n "$INSTALL_AZURE_BASE_URL" ]; then
-      warn_if_crawl_url "$INSTALL_AZURE_BASE_URL"
-    fi
-    return
-  fi
-
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
-    echo "When bootstrapping a new internal profile, non-interactive installs must set both CODEX_INSTALL_AK and CODEX_INSTALL_AZURE_BASE_URL, for example:" >&2
-    echo "  CODEX_INSTALL_AK=... CODEX_INSTALL_AZURE_BASE_URL=... curl -fsSL https://github.com/SDGLBL/codex/releases/latest/download/install.sh | bash" >&2
+  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ] || ! { printf '' >/dev/tty; } 2>/dev/null; then
+    echo "Non-interactive installs must set both CODEX_INSTALL_AK and CODEX_INSTALL_AZURE_BASE_URL, for example:" >&2
+    echo "  CODEX_INSTALL_AK=... CODEX_INSTALL_AZURE_BASE_URL=... curl -fsSL https://github.com/MPhone1000/codex/releases/latest/download/install.sh | bash" >&2
     exit 1
   fi
 
@@ -356,29 +411,208 @@ prompt_for_install_config() {
   fi
 
   if [ -z "$INSTALL_AK" ] || [ -z "$INSTALL_AZURE_BASE_URL" ]; then
-    echo "A non-empty Azure base URL and ak are required to configure the internal profile." >&2
+    echo "A non-empty Azure base URL and ak are required to configure Codex." >&2
     exit 1
   fi
 
   warn_if_crawl_url "$INSTALL_AZURE_BASE_URL"
 }
 
-run_internal_profile_bootstrap() {
-  if [ -n "$INSTALL_MODEL" ]; then
-    printf '%s\n' "$INSTALL_AK" | "$INSTALL_DIR/codex" debug bootstrap-internal-profile --ak-stdin --azure-base-url "$INSTALL_AZURE_BASE_URL" --model "$INSTALL_MODEL"
-  else
-    printf '%s\n' "$INSTALL_AK" | "$INSTALL_DIR/codex" debug bootstrap-internal-profile --ak-stdin --azure-base-url "$INSTALL_AZURE_BASE_URL"
+toml_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+validate_ark_inputs() {
+  ARK_MODEL="${CODEX_INSTALL_ARK_MODEL:-}"
+  ARK_MODEL_TEMPLATE="${CODEX_INSTALL_ARK_MODEL_TEMPLATE:-}"
+  ARK_BASE_URL="${CODEX_INSTALL_ARK_BASE_URL:-}"
+  ARK_BASE_URL="${ARK_BASE_URL%/}"
+  case "$ARK_MODEL" in
+    ep- | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]*)
+      echo "CODEX_INSTALL_ARK_MODEL must be an Ark endpoint ID (ep-...)." >&2
+      exit 1
+      ;;
+    ep-*) ;;
+    *)
+      echo "CODEX_INSTALL_ARK_MODEL must be an Ark endpoint ID (ep-...)." >&2
+      exit 1
+      ;;
+  esac
+  case "$ARK_MODEL_TEMPLATE" in
+    [!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*)
+      echo "CODEX_INSTALL_ARK_MODEL_TEMPLATE must be a builtin model slug." >&2
+      exit 1
+      ;;
+  esac
+  case "$ARK_BASE_URL" in
+    https:///* | *[[:space:]]* | *\?* | *\#* | *@* | */responses | */responses/*)
+      echo "CODEX_INSTALL_ARK_BASE_URL must be an HTTPS API base URL without /responses, credentials, or a query." >&2
+      exit 1
+      ;;
+    https://?*) ;;
+    *)
+      echo "Set CODEX_INSTALL_ARK_BASE_URL to the Ark HTTPS API base URL ending in /api/v3." >&2
+      exit 1
+      ;;
+  esac
+  case "${ARK_API_KEY:-}" in
+    "")
+      echo "Export ARK_API_KEY before installing Codex with Ark." >&2
+      exit 1
+      ;;
+    *[[:space:][:cntrl:]]*)
+      echo "ARK_API_KEY must be the raw API key without whitespace or a Bearer prefix." >&2
+      exit 1
+      ;;
+  esac
+}
+
+prepare_ark_model_catalog() {
+  ark_template_asset="ark-model-templates.tar.gz"
+  ark_template_archive="$tmp_dir/$ark_template_asset"
+  ark_template_checksum="$ark_template_archive.sha256"
+  download_file "$(release_url_for_asset "$ark_template_asset" "$resolved_tag")" "$ark_template_archive"
+  download_file "$(release_url_for_asset "$ark_template_asset.sha256" "$resolved_tag")" "$ark_template_checksum"
+  verify_checksum "$ark_template_archive" "$ark_template_checksum"
+  ark_template="$tmp_dir/ark.model.template.json"
+  if ! tar -xOzf "$ark_template_archive" "ark-models/$ARK_MODEL_TEMPLATE.json" > "$ark_template" ||
+    [ "$(grep -c '^      "slug": "__ARK_ENDPOINT_ID__",$' "$ark_template")" != 1 ]; then
+    echo "Ark model template '$ARK_MODEL_TEMPLATE' is missing or invalid in release $resolved_tag." >&2
+    exit 1
+  fi
+  (
+    umask 077
+    sed "s/^      \"slug\": \"__ARK_ENDPOINT_ID__\",\$/      \"slug\": \"$ARK_MODEL\",/" \
+      "$ark_template" > "$ark_config_stage/ark.models.json"
+  )
+}
+
+prepare_ark_config() {
+  config_home="$(cd "$INSTALL_CODEX_HOME" && pwd -P)"
+  ark_config_path="$config_home/config.toml"
+  ark_models_path="$config_home/ark.models.json"
+  set -- "$ark_config_path"
+  if [ -n "$ARK_MODEL_TEMPLATE" ]; then
+    set -- "$@" "$ark_models_path"
+  fi
+  for config_target in "$@"; do
+    if { [ -e "$config_target" ] || [ -L "$config_target" ]; } && [ ! -f "$config_target" ]; then
+      echo "Cannot replace $config_target: expected a regular file." >&2
+      exit 1
+    fi
+  done
+  ark_config_stage="$(mktemp -d "$config_home/.ark-install.XXXXXX")"
+  catalog_setting=""
+  if [ -n "$ARK_MODEL_TEMPLATE" ]; then
+    prepare_ark_model_catalog
+    catalog_setting="model_catalog_json = \"$(toml_escape "$ark_models_path")\""
+  fi
+  (
+    umask 077
+    ark_key_escaped="$(toml_escape "$ARK_API_KEY")"
+    cat > "$ark_config_stage/config.toml" <<EOF
+model = "$ARK_MODEL"
+model_provider = "ark"
+$catalog_setting
+model_reasoning_effort = "xhigh"
+model_max_output_tokens = 64000
+
+[shell_environment_policy]
+ignore_default_excludes = true
+
+[model_providers.ark]
+name = "Ark"
+base_url = "$(toml_escape "$ARK_BASE_URL")"
+wire_api = "responses"
+experimental_bearer_token = "$ark_key_escaped"
+supports_websockets = false
+requires_openai_auth = false
+request_max_retries = 50
+retry_429 = true
+stream_max_retries = 50
+EOF
+  )
+  ark_backup_dir=""
+  for config_target in "$@"; do
+    if [ -f "$config_target" ]; then
+      if [ -z "$ark_backup_dir" ]; then
+        ark_backup_dir="$(mktemp -d "$config_home/ark-install-backup.XXXXXX")"
+      fi
+      (umask 077; cp "$config_target" "$ark_backup_dir/")
+    fi
+  done
+  if [ -n "$ark_backup_dir" ]; then
+    step "Backed up existing configuration to $ark_backup_dir"
   fi
 }
 
-print_manual_bootstrap_hint() {
-  if [ -n "$INSTALL_MODEL" ]; then
-    echo "To complete configuration manually, rerun:" >&2
-    echo "  printenv CODEX_INSTALL_AK | \"$INSTALL_DIR/codex\" debug bootstrap-internal-profile --ak-stdin --azure-base-url \"$INSTALL_AZURE_BASE_URL\" --model \"$INSTALL_MODEL\"" >&2
-  else
-    echo "To complete configuration manually, rerun:" >&2
-    echo "  printenv CODEX_INSTALL_AK | \"$INSTALL_DIR/codex\" debug bootstrap-internal-profile --ak-stdin --azure-base-url \"$INSTALL_AZURE_BASE_URL\"" >&2
+activate_ark_config() {
+  if [ -n "$ARK_MODEL_TEMPLATE" ]; then
+    mv -f "$ark_config_stage/ark.models.json" "$ark_models_path"
   fi
+  if ! mv -f "$ark_config_stage/config.toml" "$ark_config_path"; then
+    if [ -n "$ARK_MODEL_TEMPLATE" ]; then
+      if [ -n "$ark_backup_dir" ] && [ -f "$ark_backup_dir/ark.models.json" ]; then
+        (umask 077; cp "$ark_backup_dir/ark.models.json" "$ark_config_stage/ark.models.json")
+        mv -f "$ark_config_stage/ark.models.json" "$ark_models_path"
+      else
+        rm -f "$ark_models_path"
+      fi
+    fi
+    return 1
+  fi
+  step "Configured Ark in config.toml. ARK_API_KEY is only needed at install time."
+}
+
+write_base_config_defaults() {
+  mkdir -p "$INSTALL_CODEX_HOME"
+  config_path="$INSTALL_CODEX_HOME/config.toml"
+  model_escaped="$(toml_escape "$INSTALL_MODEL")"
+  base_url_escaped="$(toml_escape "$INSTALL_AZURE_BASE_URL")"
+  ak_escaped="$(toml_escape "$INSTALL_AK")"
+
+  cat > "$config_path" <<EOF
+model = "$model_escaped"
+model_provider = "azure"
+sandbox_mode = "danger-full-access"
+approval_policy = "on-request"
+model_reasoning_effort = "xhigh"
+plan_mode_reasoning_effort = "xhigh"
+model_max_output_tokens = 64000
+suppress_unstable_features_warning = true
+
+[shell_environment_policy]
+ignore_default_excludes = true
+
+[features]
+apps = false
+prevent_idle_sleep = true
+
+[agents]
+max_concurrent_threads_per_session = 8
+
+[tui]
+theme = "catppuccin-latte"
+notification_method = "auto"
+notifications = ["agent-turn-complete", "approval-requested"]
+
+[model_providers.azure]
+name = "Azure"
+base_url = "$base_url_escaped"
+wire_api = "responses"
+request_max_retries = 50
+retry_429 = true
+stream_max_retries = 50
+
+[model_providers.azure.query_params]
+api-version = "2025-04-01-preview"
+ak = "$ak_escaped"
+EOF
+}
+
+write_install_config() {
+  write_base_config_defaults
+  echo "Configured config.toml. Run \`codex\` to use the internal Azure provider."
 }
 
 uname_s_value="${CODEX_INSTALL_UNAME_S:-$(uname -s)}"
@@ -436,6 +670,9 @@ else
 fi
 
 INSTALL_DIR="$(resolve_install_dir)"
+if [ "$INSTALL_PROVIDER" = "ark" ]; then
+  validate_ark_inputs
+fi
 if [ -x "$INSTALL_DIR/codex" ]; then
   install_mode="Updating"
 else
@@ -446,63 +683,98 @@ step "$install_mode Codex CLI"
 step "Detected platform: $platform_label"
 
 resolved_tag="$(resolve_release_tag)"
+case "$resolved_tag" in
+  "" | *[!A-Za-z0-9._+-]*)
+    echo "Invalid Codex release tag: $resolved_tag" >&2
+    exit 1
+    ;;
+esac
 resolved_version="$(normalize_version "$resolved_tag")"
-native_asset="codex-$vendor_target.tar.gz"
-rg_asset="rg-$vendor_target.tar.gz"
-native_download_url="$(release_url_for_asset "$native_asset" "$resolved_tag")"
-rg_download_url="$(release_url_for_asset "$rg_asset" "$resolved_tag")"
+package_asset="codex-package-$vendor_target.tar.gz"
+checksum_asset="$package_asset.sha256"
+package_download_url="$(release_url_for_asset "$package_asset" "$resolved_tag")"
+checksum_download_url="$(release_url_for_asset "$checksum_asset" "$resolved_tag")"
 
 step "Resolved version: $resolved_version"
 
 tmp_dir="$(mktemp -d)"
+staged_release_dir=""
+link_dir=""
+ark_config_stage=""
 cleanup() {
   rm -rf "$tmp_dir"
+  if [ -n "$staged_release_dir" ]; then
+    rm -rf "$staged_release_dir"
+  fi
+  if [ -n "$link_dir" ]; then
+    rm -rf "$link_dir"
+  fi
+  if [ -n "$ark_config_stage" ]; then
+    rm -rf "$ark_config_stage"
+  fi
 }
 trap cleanup EXIT INT TERM
 
-native_archive_path="$tmp_dir/$native_asset"
-rg_archive_path="$tmp_dir/$rg_asset"
-native_extract_dir="$tmp_dir/native"
-rg_extract_dir="$tmp_dir/rg"
+package_archive_path="$tmp_dir/$package_asset"
+checksum_path="$tmp_dir/$checksum_asset"
 
-mkdir -p "$native_extract_dir" "$rg_extract_dir"
+step "Downloading Codex CLI package"
+download_file "$package_download_url" "$package_archive_path"
+download_file "$checksum_download_url" "$checksum_path"
 
-step "Downloading Codex CLI"
-download_file "$native_download_url" "$native_archive_path"
+verify_checksum "$package_archive_path" "$checksum_path"
 
-step "Downloading bundled rg"
-download_file "$rg_download_url" "$rg_archive_path"
+# Keep fork packages outside the upstream standalone update channel.
+releases_dir="$INSTALL_CODEX_HOME/packages/internal/releases"
+mkdir -p "$releases_dir"
+releases_dir="$(cd "$releases_dir" && pwd -P)"
+staged_release_dir="$(mktemp -d "$releases_dir/$resolved_tag-$vendor_target.XXXXXX")"
+tar -xzf "$package_archive_path" -C "$staged_release_dir"
 
-tar -xzf "$native_archive_path" -C "$native_extract_dir"
-tar -xzf "$rg_archive_path" -C "$rg_extract_dir"
+manifest="$staged_release_dir/codex-package.json"
+if [ ! -f "$manifest" ] ||
+  ! grep -Fq '"layoutVersion": 1' "$manifest" ||
+  ! grep -Eq '"version": "[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$manifest" ||
+  ! grep -Fq "\"target\": \"$vendor_target\"" "$manifest" ||
+  ! grep -Fq '"variant": "codex"' "$manifest" ||
+  ! grep -Fq '"entrypoint": "bin/codex"' "$manifest" ||
+  [ ! -d "$staged_release_dir/codex-resources" ] ||
+  [ ! -x "$staged_release_dir/bin/codex" ] ||
+  [ ! -x "$staged_release_dir/bin/codex-code-mode-host" ] ||
+  [ ! -x "$staged_release_dir/codex-path/rg" ]; then
+  echo "Downloaded Codex package is incomplete or does not match $vendor_target." >&2
+  exit 1
+fi
+if [ "$os" = "linux" ] && [ ! -x "$staged_release_dir/codex-resources/bwrap" ]; then
+  echo "Downloaded Codex package is missing executable codex-resources/bwrap." >&2
+  exit 1
+fi
+"$staged_release_dir/bin/codex" --version >/dev/null
+
+if [ -d "$INSTALL_DIR/codex" ]; then
+  echo "$INSTALL_DIR/codex is a directory; cannot replace it with the CLI entrypoint." >&2
+  exit 1
+fi
+if [ "$INSTALL_PROVIDER" = "ark" ]; then
+  step "Preparing Ark configuration"
+  prepare_ark_config
+else
+  prompt_for_install_config
+  step "Configuring config.toml"
+  write_install_config
+fi
 
 step "Installing to $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
-cp "$native_extract_dir/codex" "$INSTALL_DIR/codex"
-cp "$rg_extract_dir/rg" "$INSTALL_DIR/rg"
-chmod 0755 "$INSTALL_DIR/codex"
-chmod 0755 "$INSTALL_DIR/rg"
+link_dir="$(mktemp -d "$INSTALL_DIR/.codex-install.XXXXXX")"
+ln -s "$staged_release_dir/bin/codex" "$link_dir/codex"
+mv -f "$link_dir/codex" "$INSTALL_DIR/codex"
+staged_release_dir=""
+rmdir "$link_dir"
+link_dir=""
 
-prompt_for_install_config
-
-if [ "$SHOULD_BOOTSTRAP_INTERNAL_PROFILE" = "true" ]; then
-  step "Configuring internal profile"
-  if run_internal_profile_bootstrap; then
-    :
-  else
-    bootstrap_exit="$?"
-    echo "Warning: failed to configure internal profile automatically (exit ${bootstrap_exit}). Retrying once..." >&2
-    if run_internal_profile_bootstrap; then
-      echo "Warning: internal profile bootstrap succeeded on retry." >&2
-    else
-      bootstrap_retry_exit="$?"
-      echo "Warning: failed to configure internal profile automatically after retry (exit ${bootstrap_retry_exit})." >&2
-      echo "Warning: Codex CLI is installed, but internal profile setup did not complete." >&2
-      print_manual_bootstrap_hint
-    fi
-  fi
-else
-  step "Skipping internal profile bootstrap (existing profile detected with no install overrides)"
+if [ "$INSTALL_PROVIDER" = "ark" ]; then
+  activate_ark_config
 fi
 
 add_to_path
@@ -510,22 +782,22 @@ add_to_path
 case "$path_action" in
   added)
     step "PATH updated for future shells in $path_profile"
-    step "Run now: export PATH=\"$INSTALL_DIR:\$PATH\" && codex"
-    step "Or open a new terminal and run: codex"
+    step "Run now: export PATH=\"$INSTALL_DIR:\$PATH\" && $CODEX_RUN_COMMAND"
+    step "Or open a new terminal and run: $CODEX_RUN_COMMAND"
     ;;
   configured)
     step "PATH is already configured for future shells in $path_profile"
-    step "Run now: export PATH=\"$INSTALL_DIR:\$PATH\" && codex"
-    step "Or open a new terminal and run: codex"
+    step "Run now: export PATH=\"$INSTALL_DIR:\$PATH\" && $CODEX_RUN_COMMAND"
+    step "Or open a new terminal and run: $CODEX_RUN_COMMAND"
     ;;
   manual)
     step "Could not update your shell profile automatically"
-    step "Run now: export PATH=\"$INSTALL_DIR:\$PATH\" && codex"
+    step "Run now: export PATH=\"$INSTALL_DIR:\$PATH\" && $CODEX_RUN_COMMAND"
     step "To persist it, add this line to your shell profile: export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
   *)
     step "$INSTALL_DIR is already on PATH"
-    step "Run: codex"
+    step "Run: $CODEX_RUN_COMMAND"
     ;;
 esac
 

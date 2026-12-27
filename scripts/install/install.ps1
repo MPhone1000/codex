@@ -24,6 +24,10 @@ function Normalize-Version {
         return "latest"
     }
 
+    if ($RawVersion.StartsWith("internal-rust-v")) {
+        return $RawVersion.Substring(15)
+    }
+
     if ($RawVersion.StartsWith("rust-v")) {
         return $RawVersion.Substring(6)
     }
@@ -41,7 +45,7 @@ function Get-ReleaseUrl {
         [string]$ResolvedVersion
     )
 
-    return "https://github.com/SDGLBL/codex/releases/download/rust-v$ResolvedVersion/$AssetName"
+    return "https://github.com/MPhone1000/codex/releases/download/internal-rust-v$ResolvedVersion/$AssetName"
 }
 
 function Path-Contains {
@@ -70,7 +74,7 @@ function Resolve-Version {
         return $normalizedVersion
     }
 
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/SDGLBL/codex/releases/latest"
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/MPhone1000/codex/releases/latest"
     if (-not $release.tag_name) {
         Write-Error "Failed to resolve the latest Codex release version."
         exit 1
