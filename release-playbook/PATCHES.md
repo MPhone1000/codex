@@ -20,6 +20,7 @@
 - `scripts/install/install.sh`：默认 Azure；`--ark` 使用 endpoint ID 和安装时密钥，备份后替换主配置，权限 0600。只有显式指定模板才安装目录；错误模板和校验失败不得破坏旧安装。两种模式保留 `xhigh`、64,000 输出上限和 `ignore_default_excludes = true`。不要把真实密钥写进测试或发布说明。
 - `scripts/install/build_ark_model_templates.py`：用本版 `codex-rs/models-manager/models.json` 生成可选模板。检查 `scripts/install/install.ps1` 与发布资产地址，不将 Unix 专属选项误写为跨平台能力。
 - `.github/workflows/internal-rust-release.yml`、`codex-cli/scripts/install_native_deps.py`：核对四个构建目标、工具链和 Git 拉取重试、V8 校验、musl 工具、符号归档、rg、完整包和校验文件。Linux 的 bwrap 必须先 strip 再计算并嵌入摘要。逐平台运行 daemon 启动检查。
+- x86_64 musl：启用上游 `CODEX_MUSL_RELEASE_LINK_FLAGS=1`，不得清空 `RUSTFLAGS` 或用空 `CARGO_ENCODED_RUSTFLAGS` 遮蔽它。确认发布日志包含 LLD 版本、单线程链接、ICF 和打包重定位参数；关闭本地 ThinLTO，保留资源采样和符号归档。
 - `.github/workflows/bazel.yml`、`sdk.yml`：检查 fork 的 runner 和上游专用作业限制。锁文件使用当前 workspace 版本，不携带上一版本号。发布成功后才允许按已审核的 main SHA 同步。
 
 ## 针对性检查示例

@@ -161,6 +161,7 @@ jobs:
         name: Install musl build tools
         env:
           TARGET: ${{ matrix.target }}
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
         run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-musl-build-tools.sh"
 
       - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
@@ -187,7 +188,7 @@ jobs:
           echo "RUSTC_WORKSPACE_WRAPPER=" >> "$GITHUB_ENV"
 
       - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
-        name: Clear sanitizer flags (musl)
+        name: Clear native sanitizer flags (musl)
         shell: bash
         run: |
           set -euo pipefail
@@ -208,14 +209,6 @@ jobs:
           {
             echo "AWS_LC_SYS_NO_JITTER_ENTROPY=1"
             echo "${target_no_jitter}=1"
-            echo "RUSTFLAGS="
-            echo "CARGO_ENCODED_RUSTFLAGS="
-            echo "RUSTDOCFLAGS="
-            echo "CARGO_BUILD_RUSTFLAGS="
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="
             echo "CFLAGS=${cflags}"
             echo "CXXFLAGS=${cxxflags}"
           } >> "$GITHUB_ENV"
@@ -261,6 +254,40 @@ jobs:
             # Keep the hosted Linux runners under their memory ceiling during late release linking.
             export CARGO_PROFILE_RELEASE_LTO=false
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            if [[ "$target" == x86_64-unknown-linux-musl ]]; then
+              # Even an empty encoded value takes precedence over the toolchain's RUSTFLAGS.
+              unset CARGO_ENCODED_RUSTFLAGS
+              if [[ "${RUSTFLAGS:-}" != *"-fuse-ld=lld"* ]]; then
+                echo "::error::Missing upstream musl release linker flags"
+                exit 1
+              fi
+              # Disable even local ThinLTO and cap LLD independently of Cargo's --jobs.
+              export CARGO_PROFILE_RELEASE_LTO=off
+              export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,--threads=1"
+              ld.lld --version
+              echo "musl RUSTFLAGS=$RUSTFLAGS"
+
+              # Report resource pressure during long links without printing command arguments.
+              python3 -u - <<'PY' &
+          import subprocess
+          import time
+          from pathlib import Path
+
+          while True:
+              print("::group::musl build resources", time.strftime("%H:%M:%S UTC", time.gmtime()))
+              subprocess.run(["free", "-h"])
+              subprocess.run(["df", "-h", "."])
+              subprocess.run(["ps", "-C", "cargo,rustc,ld,ld.lld,ld.lld-18,zig",
+                              "-o", "pid,comm,etime,%cpu,rss", "--sort=-rss"])
+              events = Path("/sys/fs/cgroup/memory.events")
+              if events.is_file():
+                  print(events.read_text().strip())
+              print("::endgroup::")
+              time.sleep(120)
+          PY
+              monitor=$!
+              trap 'kill "$monitor" 2>/dev/null || true; wait "$monitor" 2>/dev/null || true' EXIT
+            fi
             cargo build --locked --target "${target}" --release --jobs 1 --bin bwrap
             bwrap_path="target/${target}/release/bwrap"
             # The CLI verifies the exact bytes of the bundled helper.
